@@ -1,0 +1,524 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="mrbd-web-app-capable" content="yes">
+<meta name="description" content="Live aircraft radar for display glasses. See the planes around you and identify the one you are looking at.">
+<title>Overhead</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23101216'/%3E%3Ccircle cx='32' cy='32' r='20' fill='none' stroke='%233dff8a' stroke-width='3'/%3E%3Ccircle cx='32' cy='32' r='9' fill='none' stroke='%233dff8a' stroke-width='2' opacity='.6'/%3E%3Cpath d='M32 14l6 14h-12z' fill='%23ffb000'/%3E%3C/svg%3E">
+<style>
+  :root {
+    --scope: #3dff8a; --amber: #ffb000; --info: #7fe9ff; --warn: #ff5a4d;
+    --dim: #8a959e; --surface: #15181c; --surface-hi: #22272d;
+    --mono: ui-monospace, "SF Mono", Menlo, Consolas, "Roboto Mono", monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; margin: 0; background: #000; color: #fff; overflow: hidden; }
+  body { font-family: var(--mono); display: grid; place-items: center; -webkit-font-smoothing: antialiased; }
+  .screen { display: none; width: min(100vw, 100vh); height: min(100vw, 100vh); }
+  .screen.on { display: flex; }
+  #home, #cal { flex-direction: column; justify-content: center; gap: 4.2%; padding: 9%; }
+  h1 { margin: 0; font-size: clamp(30px, 9vmin, 54px); letter-spacing: .18em; color: var(--scope); font-weight: 700; }
+  p { margin: 0; font-size: clamp(14px, 3.5vmin, 21px); line-height: 1.4; color: var(--dim); }
+  p b { color: #fff; font-weight: 600; }
+  .btns { display: flex; flex-direction: column; gap: 12px; margin-top: 2%; }
+  button {
+    font: 600 clamp(17px, 4.2vmin, 25px) var(--mono); letter-spacing: .06em; text-align: left;
+    color: #fff; background: var(--surface); border: 2px solid var(--surface-hi);
+    border-radius: 14px; padding: .62em .9em; cursor: pointer; outline: none;
+  }
+  button:focus { border-color: var(--scope); background: var(--surface-hi); color: var(--scope); }
+  #note { min-height: 2.8em; }
+  #note.err { color: var(--warn); }
+  #cal { align-items: flex-start; }
+  #calHdg { font-size: clamp(60px, 22vmin, 132px); font-weight: 700; color: var(--amber); line-height: 1; font-variant-numeric: tabular-nums; }
+  #calState { color: var(--info); }
+  #radar { position: relative; }
+  canvas { width: 100%; height: 100%; display: block; outline: none; }
+</style>
+</head>
+<body>
+
+<main id="home" class="screen on">
+  <h1>OVERHEAD</h1>
+  <p>Live aircraft around you. Look at a plane and it is identified.</p>
+  <div class="btns">
+    <button id="bStart">Start radar</button>
+    <button id="bCal">Set north</button>
+    <button id="bDemo">Demo (simulated traffic)</button>
+  </div>
+  <p id="note" role="status"></p>
+</main>
+
+<main id="cal" class="screen">
+  <p>Face <b>true north</b>, then pinch.</p>
+  <div id="calHdg">---</div>
+  <p id="calState" role="status">Waiting for compass</p>
+  <p>Left / right trims 5&deg;. Up resets. Back when done.</p>
+</main>
+
+<main id="radar" class="screen">
+  <canvas id="cv" tabindex="0" aria-label="Aircraft radar"></canvas>
+</main>
+
+<script>
+(() => {
+'use strict';
+
+/* ---------- small helpers ---------- */
+const D2R = Math.PI / 180, R2D = 180 / Math.PI;
+const norm = d => ((d % 360) + 360) % 360;
+const diff = (a, b) => { const d = norm(a - b); return d > 180 ? d - 360 : d; };
+const $ = id => document.getElementById(id);
+const Q = new URLSearchParams(location.search);
+const store = {
+  get(k, d) { try { const v = localStorage.getItem('overhead.' + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem('overhead.' + k, JSON.stringify(v)); } catch (e) {} },
+};
+
+/* Optional settings passed once in the URL and remembered:
+   ?api=https://your-relay.example   your own relay (most reliable data path)
+   ?lat=..&lon=..                    fixed position instead of GPS
+   ?hdg=..                           fixed heading (desktop testing only) */
+if (Q.get('api')) store.set('api', Q.get('api').replace(/\/+$/, ''));
+const API = store.get('api', '');
+const FIXED_HDG = Q.get('hdg') !== null && Q.get('hdg') !== '' ? norm(+Q.get('hdg')) : null;
+
+const RANGES = [5, 10, 20, 40, 80];
+const CONE = 18;            // half-angle of the "looking at" cone, degrees
+const POLL_MS = 8000;
+const STALE_MS = 30000;
+
+/* ---------- state ---------- */
+let screen = 'home';
+let demo = false, running = false;
+let range = store.get('range', 20);
+let offset = store.get('offset', 0);
+let rawHdg = null, hdgAbsolute = false, sawAbsoluteEvent = false, useBack = false;
+let pos = null, posErr = '';
+let planes = new Map();
+let lastOk = 0, feedErr = '', srcIdx = 0, srcName = '', trying = '';
+let lockHex = null, autoHex = null;
+let geoId = null, pollTimer = null, drawTimer = null, ctl = null;
+const routes = new Map();
+
+/* ---------- orientation ---------- */
+// Turns the device rotation (alpha/beta/gamma) into the compass bearing of where
+// the wearer is facing. Uses the top edge when the device lies flat and the
+// back face when it is upright, so it works for either sensor mounting.
+function facing(a, b, g) {
+  const A = a * D2R, B = b * D2R, G = g * D2R;
+  const cA = Math.cos(A), sA = Math.sin(A), cB = Math.cos(B), sB = Math.sin(B), cG = Math.cos(G), sG = Math.sin(G);
+  const up = Math.abs(sB);
+  if (up > 0.72) useBack = true; else if (up < 0.5) useBack = false;
+  const e = useBack ? -(cG * sA * sB + cA * sG) : -cB * sA;
+  const n = useBack ? -(sA * sG - cA * cG * sB) : cA * cB;
+  return norm(Math.atan2(e, n) * R2D);
+}
+function onOrientation(ev) {
+  let h = null, abs = false;
+  if (typeof ev.webkitCompassHeading === 'number' && !isNaN(ev.webkitCompassHeading)) { h = ev.webkitCompassHeading; abs = true; }
+  else if (typeof ev.alpha === 'number' && ev.alpha !== null) {
+    abs = ev.absolute === true || ev.type === 'deviceorientationabsolute';
+    if (sawAbsoluteEvent && !abs) return;       // prefer the absolute stream once it exists
+    h = facing(ev.alpha, ev.beta || 0, ev.gamma || 0);
+  }
+  if (h === null) return;
+  if (abs) sawAbsoluteEvent = true;
+  hdgAbsolute = abs;
+  rawHdg = rawHdg === null ? h : norm(rawHdg + diff(h, rawHdg) * 0.3);
+  if (screen === 'cal') paintCal();
+}
+let oriOn = false;
+async function startOrientation(askPermission) {
+  if (oriOn) return;
+  if (askPermission) {
+    for (const E of [window.DeviceOrientationEvent, window.DeviceMotionEvent]) {
+      if (E && typeof E.requestPermission === 'function') { try { await E.requestPermission(); } catch (e) {} }
+    }
+  }
+  window.addEventListener('deviceorientationabsolute', onOrientation);
+  window.addEventListener('deviceorientation', onOrientation);
+  oriOn = true;
+}
+function stopOrientation() {
+  if (!oriOn) return;
+  window.removeEventListener('deviceorientationabsolute', onOrientation);
+  window.removeEventListener('deviceorientation', onOrientation);
+  oriOn = false;
+}
+const heading = () => FIXED_HDG !== null ? FIXED_HDG : rawHdg === null ? null : norm(rawHdg + offset);
+
+/* ---------- position ---------- */
+function startGeo() {
+  if (Q.get('lat') && Q.get('lon')) { pos = { lat: +Q.get('lat'), lon: +Q.get('lon') }; return; }
+  if (!navigator.geolocation) { posErr = 'NO LOCATION SERVICE'; return; }
+  posErr = '';
+  geoId = navigator.geolocation.watchPosition(
+    p => { pos = { lat: p.coords.latitude, lon: p.coords.longitude }; posErr = ''; if (!lastOk && running) poll(); },
+    e => { if (!pos) posErr = e.code === 1 ? 'LOCATION NOT ALLOWED' : 'NO LOCATION FIX'; },
+    { enableHighAccuracy: true, maximumAge: 15000, timeout: 20000 });
+}
+function stopGeo() { if (geoId !== null) { navigator.geolocation.clearWatch(geoId); geoId = null; } }
+
+/* ---------- live traffic ---------- */
+async function getJSON(url) {
+  const c = new AbortController(); ctl = c;
+  const t = setTimeout(() => c.abort(), 7000);
+  try {
+    const r = await fetch(url, { signal: c.signal, cache: 'no-store' });
+    if (r.status === 404) return null;
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    return await r.json();
+  } finally { clearTimeout(t); }
+}
+// The open ADS-B networks do not allow direct browser calls, so the page tries
+// your own relay first (if set), then the feed directly, then public relays.
+function relays(direct) {
+  return [
+    ['corsproxy', 'https://corsproxy.io/?url=' + encodeURIComponent(direct)],
+    ['allorigins', 'https://api.allorigins.win/raw?url=' + encodeURIComponent(direct)],
+    ['codetabs', 'https://api.codetabs.com/v1/proxy?quest=' + encodeURIComponent(direct)],
+  ];
+}
+function trafficSources(lat, lon, nm) {
+  const path = `/v2/point/${lat}/${lon}/${nm}`, direct = 'https://api.adsb.lol' + path;
+  const list = API ? [['relay', API + path]] : [];
+  return list.concat([['adsb.lol', direct]], relays(direct));
+}
+async function fetchTraffic() {
+  // Position is rounded to about 1 km before it leaves the glasses.
+  const nm = Math.min(100, Math.max(25, Math.ceil(range * 1.25)));
+  const list = trafficSources(pos.lat.toFixed(2), pos.lon.toFixed(2), nm);
+  for (let k = 0; k < list.length; k++) {
+    const i = (srcIdx + k) % list.length;
+    trying = list[i][0];
+    try {
+      const j = await getJSON(list[i][1]);
+      const ac = j && (j.ac || j.aircraft);
+      if (!Array.isArray(ac)) throw new Error('bad payload');
+      ingest(ac); srcIdx = i; srcName = list[i][0]; lastOk = Date.now(); feedErr = ''; trying = '';
+      return;
+    } catch (e) { if (!running) return; }
+  }
+  trying = ''; feedErr = 'NO DATA FEED';
+}
+function ingest(ac) {
+  const now = Date.now(), m = new Map();
+  for (const a of ac) {
+    if (!a || typeof a.lat !== 'number' || typeof a.lon !== 'number' || !a.hex) continue;
+    const alt = typeof a.alt_baro === 'number' ? a.alt_baro : typeof a.alt_geom === 'number' ? a.alt_geom : null;
+    m.set(a.hex, {
+      hex: a.hex, cs: (a.flight || '').trim(), reg: a.r || '', type: a.t || '', desc: a.desc || '',
+      alt, ground: a.alt_baro === 'ground',
+      gs: typeof a.gs === 'number' ? a.gs : 0,
+      track: typeof a.track === 'number' ? a.track : typeof a.true_heading === 'number' ? a.true_heading : null,
+      vr: typeof a.baro_rate === 'number' ? a.baro_rate : typeof a.geom_rate === 'number' ? a.geom_rate : 0,
+      lat: a.lat, lon: a.lon, t0: now - (typeof a.seen_pos === 'number' ? a.seen_pos : 0) * 1000,
+    });
+  }
+  planes = m;
+}
+async function poll() {
+  clearTimeout(pollTimer);
+  if (!running || demo) return;
+  if (pos) await fetchTraffic();
+  if (running) pollTimer = setTimeout(poll, POLL_MS);
+}
+async function lookupRoute(cs) {
+  if (demo || !cs || routes.has(cs)) return;
+  routes.set(cs, null);
+  const direct = 'https://api.adsbdb.com/v0/callsign/' + encodeURIComponent(cs);
+  const list = (API ? [['relay', API + '/route/' + encodeURIComponent(cs)]] : []).concat([['adsbdb', direct]], relays(direct).slice(0, 2));
+  for (const [, url] of list) {
+    try {
+      const j = await getJSON(url);
+      if (j === null) return;                                   // feed says: unknown callsign
+      const f = j.response && j.response.flightroute;
+      if (f && f.origin && f.destination) {
+        routes.set(cs, {
+          from: f.origin.iata_code || f.origin.icao_code || '?', to: f.destination.iata_code || f.destination.icao_code || '?',
+          airline: (f.airline && f.airline.name) || '',
+        });
+      }
+      return;
+    } catch (e) {}
+  }
+}
+
+/* ---------- demo traffic (clearly labelled on screen) ---------- */
+function loadDemo() {
+  const base = pos || { lat: 38.75, lon: -90.37 }; pos = base;
+  const now = Date.now(), m = new Map();
+  const mk = (hex, cs, type, desc, brg, dist, alt, gs, track, vr, from, to, airline) => {
+    const lat = base.lat + dist * Math.cos(brg * D2R) / 60;
+    const lon = base.lon + dist * Math.sin(brg * D2R) / (60 * Math.cos(base.lat * D2R));
+    m.set(hex, { hex, cs, reg: '', type, desc, alt, ground: false, gs, track, vr, lat, lon, t0: now });
+    if (from) routes.set(cs, { from, to, airline });
+  };
+  mk('d01', 'SWA1482', 'B738', 'BOEING 737-800', 8, 9.5, 11200, 310, 215, -1400, 'DEN', 'STL', 'Southwest Airlines');
+  mk('d02', 'AAL2207', 'A321', 'AIRBUS A-321', 52, 16, 34000, 455, 265, 0, 'CLT', 'LAX', 'American Airlines');
+  mk('d03', 'N512KS', 'C172', 'CESSNA 172 Skyhawk', 96, 3.1, 2400, 104, 330, 200);
+  mk('d04', 'UPS2916', 'B763', 'BOEING 767-300', 148, 18.5, 27000, 440, 20, 1800, 'SDF', 'MSP', 'UPS Airlines');
+  mk('d05', 'DAL889', 'B739', 'BOEING 737-900', 201, 12, 6800, 250, 35, -900, 'ATL', 'STL', 'Delta Air Lines');
+  mk('d06', 'N407AE', 'EC35', 'AIRBUS HELICOPTERS H-135', 243, 2.2, 1300, 118, 90, 0);
+  mk('d07', 'RCH351', 'C17', 'BOEING C-17 Globemaster III', 291, 14.5, 23000, 420, 110, 0);
+  mk('d08', 'FDX1620', 'MD11', 'MCDONNELL DOUGLAS MD-11', 331, 19, 36000, 470, 170, 0, 'MEM', 'ORD', 'FedEx');
+  mk('d09', 'N88TX', 'SR22', 'CIRRUS SR-22', 349, 6.4, 5500, 165, 120, 0);
+  planes = m; lastOk = now;
+}
+
+/* ---------- geometry ---------- */
+function visible(now, hdg) {
+  const out = [];
+  if (!pos) return out;
+  const cosLat = Math.cos(pos.lat * D2R);
+  for (const p of planes.values()) {
+    if (p.ground) continue;
+    let lat = p.lat, lon = p.lon;
+    if (p.track !== null && p.gs > 30) {                         // glide blips forward between updates
+      const nm = p.gs * Math.min(60, (now - p.t0) / 1000) / 3600;
+      lat += nm * Math.cos(p.track * D2R) / 60;
+      lon += nm * Math.sin(p.track * D2R) / (60 * Math.cos(lat * D2R));
+    }
+    const dx = (lon - pos.lon) * cosLat * 60, dy = (lat - pos.lat) * 60;
+    const dist = Math.hypot(dx, dy);
+    if (dist > range) continue;
+    const brg = norm(Math.atan2(dx, dy) * R2D);
+    out.push({ p, dist, brg, rel: diff(brg, hdg || 0) });
+  }
+  return out;
+}
+function chooseAuto(vis, haveHdg) {
+  if (!haveHdg) return null;
+  let best = null, bs = Infinity;
+  for (const v of vis) {
+    const e = Math.abs(v.rel);
+    if (e > CONE) continue;
+    const s = e + v.dist * 0.4 - (v.p.hex === autoHex ? 6 : 0);   // stickiness stops flicker
+    if (s < bs) { bs = s; best = v; }
+  }
+  return best;
+}
+
+/* ---------- drawing ---------- */
+const cv = $('cv'), g = cv.getContext('2d');
+const C = { scope: '#3dff8a', amber: '#ffb000', info: '#7fe9ff', warn: '#ff5a4d', dim: '#8a959e', white: '#ffffff' };
+const CX = 300, CY = 248, RR = 196;
+function fitCanvas() {
+  const size = Math.min(window.innerWidth, window.innerHeight) || 600;
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const px = Math.round(size * dpr);
+  if (cv.width !== px) { cv.width = px; cv.height = px; }
+  g.setTransform(px / 600, 0, 0, px / 600, 0, 0);
+}
+const font = (px, w) => { g.font = `${w || 500} ${px}px ui-monospace, "SF Mono", Menlo, Consolas, "Roboto Mono", monospace`; };
+function text(s, x, y, color, px, w, align) { font(px, w); g.fillStyle = color; g.textAlign = align || 'left'; g.fillText(s, x, y); }
+const fmtAlt = p => p.alt === null ? 'ALT ?' : p.alt >= 18000 ? 'FL' + String(Math.round(p.alt / 100)).padStart(3, '0') : Math.round(p.alt / 100) * 100 + ' FT';
+const name = p => p.cs || p.reg || p.hex.toUpperCase();
+const fit = (s, n) => s.length > n ? s.slice(0, n - 1).trimEnd() + '.' : s;
+const turn = rel => Math.abs(rel) < 4 ? 'DEAD AHEAD' : `TURN ${rel < 0 ? 'LEFT' : 'RIGHT'} ${Math.round(Math.abs(rel))}\u00b0`;
+
+function draw() {
+  fitCanvas();
+  const now = Date.now(), hdg = heading(), haveHdg = hdg !== null, rot = haveHdg ? hdg : 0;
+  const vis = visible(now, rot);
+  if (lockHex && !vis.some(v => v.p.hex === lockHex)) lockHex = null;   // left range or dropped off the feed
+  const target = lockHex ? vis.find(v => v.p.hex === lockHex) : chooseAuto(vis, haveHdg);
+  if (!lockHex) autoHex = target ? target.p.hex : null;
+  if (target) lookupRoute(target.p.cs);
+  const stale = !demo && lastOk && now - lastOk > STALE_MS;
+
+  g.clearRect(0, 0, 600, 600);
+  g.lineCap = 'round';
+
+  // scope
+  g.globalAlpha = stale ? 0.45 : 1;
+  g.strokeStyle = C.scope;
+  g.lineWidth = 2; g.globalAlpha *= 0.9; g.beginPath(); g.arc(CX, CY, RR, 0, 6.2832); g.stroke();
+  g.lineWidth = 1.2; g.globalAlpha = (stale ? 0.45 : 1) * 0.4; g.beginPath(); g.arc(CX, CY, RR / 2, 0, 6.2832); g.stroke();
+  g.globalAlpha = 1;
+  // compass rim, rotates as the head turns
+  for (let d = 0; d < 360; d += 30) {
+    const a = (d - rot) * D2R, s = Math.sin(a), c = Math.cos(a), card = d % 90 === 0;
+    g.strokeStyle = C.scope; g.globalAlpha = card ? 0.9 : 0.45; g.lineWidth = card ? 2 : 1.2;
+    g.beginPath(); g.moveTo(CX + s * RR, CY - c * RR); g.lineTo(CX + s * (RR - (card ? 12 : 7)), CY - c * (RR - (card ? 12 : 7))); g.stroke();
+    if (card) {
+      g.globalAlpha = 1; g.textBaseline = 'middle';
+      text('NESW'[d / 90], CX + s * (RR - 27), CY - c * (RR - 27), d === 0 ? C.amber : C.scope, 19, 700, 'center');
+      g.textBaseline = 'alphabetic';
+    }
+  }
+  g.globalAlpha = 1;
+  // view cone
+  if (haveHdg) {
+    g.strokeStyle = C.amber; g.lineWidth = 1.2; g.globalAlpha = 0.38; g.setLineDash([5, 7]);
+    for (const sgn of [-1, 1]) { const a = sgn * CONE * D2R; g.beginPath(); g.moveTo(CX, CY); g.lineTo(CX + Math.sin(a) * RR, CY - Math.cos(a) * RR); g.stroke(); }
+    g.setLineDash([]); g.globalAlpha = 1;
+  }
+  // you
+  g.fillStyle = C.white; g.beginPath(); g.moveTo(CX, CY - 9); g.lineTo(CX + 6, CY + 6); g.lineTo(CX, CY + 2); g.lineTo(CX - 6, CY + 6); g.closePath(); g.fill();
+  text(range / 2 + '', CX + 5, CY + RR / 2 - 6, C.scope, 13, 500);
+
+  // aircraft
+  const labelAll = vis.length <= 7;
+  for (const v of vis) {
+    const r = v.dist / range * RR, a = v.rel * D2R, x = CX + Math.sin(a) * r, y = CY - Math.cos(a) * r;
+    const sel = target && v.p.hex === target.p.hex;
+    const low = v.p.alt !== null && v.p.alt < 3000 && v.dist < 5;
+    const col = sel ? C.amber : low ? C.warn : C.info;
+    g.save(); g.translate(x, y);
+    if (v.p.track !== null) {
+      g.rotate((v.p.track - rot) * D2R);
+      g.fillStyle = col; g.beginPath(); g.moveTo(0, -10); g.lineTo(7, 8); g.lineTo(0, 4); g.lineTo(-7, 8); g.closePath(); g.fill();
+    } else { g.fillStyle = col; g.beginPath(); g.arc(0, 0, 5, 0, 6.2832); g.fill(); }
+    g.restore();
+    if (sel) { g.strokeStyle = C.amber; g.lineWidth = 2; g.beginPath(); g.arc(x, y, 17, 0, 6.2832); g.stroke(); }
+    if (sel || labelAll) {
+      const right = x < CX + 110;
+      text(fit(name(v.p), 8), x + (right ? 22 : -22), y + 5, col, 15, sel ? 700 : 500, right ? 'left' : 'right');
+    }
+  }
+
+  // top readouts
+  text(haveHdg ? 'HDG ' + String(Math.round(hdg) % 360).padStart(3, '0') + '\u00b0' : 'NORTH UP', 22, 30, C.white, 20, 600);
+  text(range + ' NM', 578, 30, C.white, 20, 600, 'right');
+  let st, sc = C.scope;
+  if (demo) { st = 'DEMO'; sc = C.amber; }
+  else if (posErr) { st = posErr; sc = C.warn; }
+  else if (!pos) { st = 'FINDING YOU'; sc = C.dim; }
+  else if (feedErr && !lastOk) { st = feedErr; sc = C.warn; }
+  else if (!lastOk) { st = trying ? 'TRYING ' + trying.toUpperCase() : 'CONNECTING'; sc = C.dim; }
+  else if (stale) { st = 'STALE ' + Math.round((now - lastOk) / 1000) + 'S'; sc = C.warn; }
+  else st = vis.length + ' AIRCRAFT';
+  text(st, 300, 30, sc, 15, 600, 'center');
+
+  // target card
+  g.strokeStyle = C.scope; g.globalAlpha = 0.35; g.lineWidth = 1; g.beginPath(); g.moveTo(22, 466); g.lineTo(578, 466); g.stroke(); g.globalAlpha = 1;
+  if (target) {
+    const p = target.p, rt = routes.get(p.cs);
+    text(fit(name(p), 9), 22, 506, C.amber, 38, 700);
+    text(p.type || '', 578, 496, C.info, 24, 600, 'right');
+    text(lockHex ? 'LOCKED' : 'IN VIEW', 578, 518, lockHex ? C.amber : C.dim, 13, 600, 'right');
+    const line2 = rt ? `${rt.from} \u2192 ${rt.to}${rt.airline ? '  ' + rt.airline : ''}` : (p.desc || (p.reg && p.cs ? p.reg : ''));
+    text(fit(line2, 40), 22, 535, C.white, 19, 500);
+    const arrow = p.vr > 300 ? ' \u2191' : p.vr < -300 ? ' \u2193' : '';
+    text(`${fmtAlt(p)}${arrow}   ${Math.round(p.gs)} KT   ${target.dist.toFixed(1)} NM`, 22, 561, C.info, 19, 600);
+    const el = p.alt !== null ? Math.round(Math.atan2(p.alt / 6076, Math.max(0.05, target.dist)) * R2D) : null;
+    const look = (haveHdg ? turn(target.rel) : 'BEARING ' + String(Math.round(target.brg)).padStart(3, '0') + '\u00b0') + (el !== null ? `   ${el}\u00b0 UP` : '');
+    text(look, 22, 586, C.scope, 17, 600);
+  } else if (vis.length) {
+    const n = vis.reduce((a, b) => (b.dist < a.dist ? b : a));
+    text(haveHdg ? 'LOOK AT A PLANE' : 'PICK A PLANE', 22, 506, C.dim, 22, 600);
+    text('NEAREST ' + fit(name(n.p), 9), 22, 537, C.white, 22, 600);
+    text(`${n.dist.toFixed(1)} NM   ${haveHdg ? turn(n.rel) : 'BEARING ' + String(Math.round(n.brg)).padStart(3, '0') + '\u00b0'}`, 22, 563, C.info, 19, 600);
+    text('LEFT / RIGHT TO STEP THROUGH', 22, 586, C.dim, 14, 500);
+  } else {
+    const msg = posErr ? 'TURN ON LOCATION FOR THIS APP' : !pos ? 'WAITING FOR LOCATION' : feedErr && !lastOk ? 'COULD NOT REACH A FLIGHT FEED' : !lastOk ? 'LOADING TRAFFIC' : `NOTHING WITHIN ${range} NM`;
+    text(msg, 22, 520, C.dim, 20, 600);
+    text(lastOk ? 'UP / DOWN CHANGES RANGE' : feedErr ? 'RETRYING EVERY FEW SECONDS' : '', 22, 552, C.dim, 15, 500);
+  }
+  if (srcName && !demo) text('VIA ' + srcName.toUpperCase(), 578, 586, C.dim, 12, 500, 'right');
+}
+
+/* ---------- run control ---------- */
+function loop() { clearTimeout(drawTimer); if (!running || document.hidden) return; draw(); drawTimer = setTimeout(loop, 80); }
+async function startRadar(asDemo, askPermission) {
+  demo = asDemo; running = true; lockHex = autoHex = null; feedErr = ''; lastOk = 0; srcName = ''; planes = new Map();
+  await startOrientation(askPermission);
+  if (demo) loadDemo(); else { startGeo(); poll(); }
+  loop();
+}
+function stopRadar() {
+  running = false; clearTimeout(pollTimer); clearTimeout(drawTimer);
+  if (ctl) ctl.abort();
+  stopGeo();
+  if (demo) pos = null;
+}
+document.addEventListener('visibilitychange', () => {
+  if (screen !== 'radar' || !running) return;
+  if (document.hidden) { clearTimeout(pollTimer); clearTimeout(drawTimer); if (ctl) ctl.abort(); }
+  else { poll(); loop(); }
+});
+window.addEventListener('resize', () => { if (screen === 'radar' && running) draw(); });
+
+/* ---------- screens (Back = browser history, as on the glasses) ---------- */
+let lastHomeBtn = 'bStart';
+function show(s) {
+  if (screen === 'radar' && s !== 'radar') stopRadar();
+  if (screen === 'cal' && s !== 'cal') stopOrientation();
+  screen = s;
+  for (const id of ['home', 'cal', 'radar']) $(id).classList.toggle('on', id === s);
+  if (s === 'home') { paintNote(); $(lastHomeBtn).focus(); }
+  if (s === 'radar') cv.focus();
+  if (s === 'cal') paintCal();
+}
+function open(s) { history.pushState({ s }, ''); show(s); }
+window.addEventListener('popstate', e => show((e.state && e.state.s) || 'home'));
+
+function paintNote(msg, err) {
+  const n = $('note');
+  n.className = err ? 'err' : '';
+  n.textContent = msg || (offset ? `North trim ${offset > 0 ? '+' : ''}${Math.round(offset)}\u00b0 saved.` : 'Up / down sets range. Left / right steps through planes. Pinch locks one.');
+}
+function paintCal() {
+  const h = heading();
+  $('calHdg').textContent = h === null ? '---' : String(Math.round(h) % 360).padStart(3, '0') + '\u00b0';
+  $('calState').textContent = rawHdg === null ? 'Waiting for compass' : (hdgAbsolute ? 'Compass live' : 'Relative compass: set north each session') + (offset ? `  (trim ${offset > 0 ? '+' : ''}${Math.round(offset)}\u00b0)` : '');
+}
+
+$('bStart').addEventListener('click', () => { lastHomeBtn = 'bStart'; open('radar'); startRadar(false, true); });
+$('bDemo').addEventListener('click', () => { lastHomeBtn = 'bDemo'; open('radar'); startRadar(true, false); });
+$('bCal').addEventListener('click', () => { lastHomeBtn = 'bCal'; open('cal'); startOrientation(true); });
+
+const homeBtns = ['bStart', 'bCal', 'bDemo'];
+window.addEventListener('keydown', e => {
+  const k = e.key;
+  if (k === 'Escape' || k === 'Backspace') { if (screen !== 'home') { e.preventDefault(); history.back(); } return; }   // desktop only
+  if (screen === 'home') {
+    if (k === 'ArrowDown' || k === 'ArrowUp' || k === 'ArrowLeft' || k === 'ArrowRight') {
+      e.preventDefault();
+      const i = Math.max(0, homeBtns.indexOf(document.activeElement && document.activeElement.id));
+      const j = (i + (k === 'ArrowDown' || k === 'ArrowRight' ? 1 : homeBtns.length - 1)) % homeBtns.length;
+      $(homeBtns[j]).focus();
+    }
+    return;                                                     // Enter / pinch clicks the focused button natively
+  }
+  if (screen === 'cal') {
+    if (k === 'Enter' || k === ' ') { e.preventDefault(); if (rawHdg !== null) { offset = diff(0, rawHdg); store.set('offset', offset); } }
+    else if (k === 'ArrowLeft') { e.preventDefault(); offset = diff(offset - 5, 0); store.set('offset', offset); }
+    else if (k === 'ArrowRight') { e.preventDefault(); offset = diff(offset + 5, 0); store.set('offset', offset); }
+    else if (k === 'ArrowUp') { e.preventDefault(); offset = 0; store.set('offset', 0); }
+    else return;
+    paintCal(); return;
+  }
+  // radar
+  if (k === 'ArrowUp' || k === 'ArrowDown') {
+    e.preventDefault();
+    const i = Math.max(0, RANGES.indexOf(range)), j = Math.min(RANGES.length - 1, Math.max(0, i + (k === 'ArrowUp' ? 1 : -1)));
+    if (j !== i) { range = RANGES[j]; store.set('range', range); if (!demo && pos) poll(); }
+  } else if (k === 'ArrowLeft' || k === 'ArrowRight') {
+    e.preventDefault();
+    const vis = visible(Date.now(), heading() || 0).sort((a, b) => a.rel - b.rel);
+    if (!vis.length) return;
+    const cur = lockHex || autoHex;
+    let i = vis.findIndex(v => v.p.hex === cur);
+    if (i < 0) i = vis.reduce((bi, v, n) => Math.abs(v.rel) < Math.abs(vis[bi].rel) ? n : bi, 0);
+    else i = (i + (k === 'ArrowRight' ? 1 : vis.length - 1)) % vis.length;
+    lockHex = vis[i].p.hex;
+  } else if (k === 'Enter' || k === ' ') {
+    e.preventDefault();
+    lockHex = lockHex ? null : autoHex;
+  } else return;
+  draw();
+});
+
+if (!RANGES.includes(range)) range = 20;
+history.replaceState({ s: 'home' }, '');
+show('home');
+if (Q.get('demo') === '1') $('bDemo').click();
+})();
+</script>
+</body>
+</html>
