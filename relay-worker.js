@@ -9,18 +9,27 @@ const HEADERS = {
 const reply = (body, status, source) =>
   new Response(body, { status: status || 200, headers: source ? Object.assign({ 'x-source': source }, HEADERS) : HEADERS });
 
-// Two independent open flight networks. If one refuses, the other is tried.
+// Four independent open flight networks. Seen from Cloudflare (Dec 2026 logs),
+// adsb.lol answers but often says "too many requests", because Cloudflare's
+// outgoing addresses are shared with other people's Workers. The other three
+// refuse Cloudflare outright (403) but cost almost nothing to ask.
 const FEEDS = {
   lol: (lat, lon, nm) => 'https://api.adsb.lol/v2/point/' + lat + '/' + lon + '/' + nm,
   fi: (lat, lon, nm) => 'https://opendata.adsb.fi/api/v3/lat/' + lat + '/lon/' + lon + '/dist/' + nm,
+  live: (lat, lon, nm) => 'https://api.airplanes.live/v2/point/' + lat + '/' + lon + '/' + nm,
+  one: (lat, lon, nm) => 'https://api.adsb.one/v2/point/' + lat + '/' + lon + '/' + nm,
 };
+const ORDER = ['lol', 'fi', 'live', 'one'];
 // Last good answer per area, kept in memory. It absorbs bursts of requests and
 // covers short outages, so the networks are asked at most once every few seconds.
 const recent = new Map();
-const FRESH_MS = 4000, STALE_MS = 90000;
+let probeHit = null;
+const FRESH_MS = 4000, STALE_MS = 150000;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-async function get(url) {
-  const r = await fetch(url, { headers: { accept: 'application/json', 'user-agent': 'overhead-relay' } });
+async function get(url, ms) {
+  // A time limit each, so one slow network cannot use up the app's patience.
+  const r = await fetch(url, { headers: { accept: 'application/json', 'user-agent': 'overhead-relay' }, signal: AbortSignal.timeout(ms || 3500) });
   if (!r.ok) throw new Error('HTTP ' + r.status);
   const body = await r.text();
   if (body.charAt(0) !== '{') throw new Error('not JSON');
@@ -42,7 +51,7 @@ async function lookup(key, url) {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url), path = url.pathname;
-    if (path === '/') return reply('{"ok":true,"service":"overhead-relay","version":4}');
+    if (path === '/') return reply('{"ok":true,"service":"overhead-relay","version":6}');
 
     // Compass test readings sent by the glasses, kept for a week so the heading
     // math can be checked against what the sensors really report.
@@ -54,6 +63,20 @@ export default {
       return reply('{"ok":true}');
     }
 
+    // Health check of each flight network as seen from Cloudflare: /probe
+    if (path === '/probe') {
+      const now = Date.now();
+      if (probeHit && now - probeHit.t < 30000) return reply(probeHit.body);
+      const out = { colo: (request.cf && request.cf.colo) || '', feeds: {} };
+      await Promise.all(ORDER.map(async name => {
+        const t = Date.now();
+        try { const j = JSON.parse(await get(FEEDS[name]('31.34', '-85.60', '40'))); out.feeds[name] = { ok: true, aircraft: (j.ac || j.aircraft || []).length, ms: Date.now() - t }; }
+        catch (e) { out.feeds[name] = { ok: false, why: e.message, ms: Date.now() - t }; }
+      }));
+      probeHit = { t: now, body: JSON.stringify(out) };
+      return reply(probeHit.body);
+    }
+
     // Aircraft near a point: /v2/point/<lat>/<lon>/<radius in nautical miles>
     let m = path.match(/^\/v2\/point\/(-?\d{1,2}(?:\.\d+)?)\/(-?\d{1,3}(?:\.\d+)?)\/(\d{1,3})$/);
     if (m) {
@@ -61,15 +84,21 @@ export default {
       const hit = only ? null : recent.get(path), now = Date.now();
       if (hit && now - hit.t < FRESH_MS) return reply(hit.body, 200, hit.src + ' (recent)');
       const errors = [];
-      for (const name of only ? [only] : ['lol', 'fi']) {
+      // adsb.lol first; a "too many requests" or a stall gets two more goes after short waits.
+      const plan = only ? [[only, 0]] : [['lol', 0], ['lol', 500], ['fi', 0], ['live', 0], ['one', 0], ['lol', 900]];
+      for (const [name, wait] of plan) {
         try {
-          const body = await get(FEEDS[name](m[1], m[2], m[3]));
+          if (wait) await sleep(wait + Math.random() * 300);
+          const body = await get(FEEDS[name](m[1], m[2], m[3]), name === 'lol' ? 3000 : 2000);
           if (!only) { if (recent.size > 200) recent.clear(); recent.set(path, { t: Date.now(), body: body, src: name }); }
+          if (errors.length) console.log('served by', name, 'after', errors.join('; '));
           return reply(body, 200, name);
         } catch (e) { errors.push(name + ': ' + e.message); }
       }
+      const colo = (request.cf && request.cf.colo) || '';
+      console.warn('all flight networks failed', colo, path, errors.join('; '));
       if (hit && now - hit.t < STALE_MS) return reply(hit.body, 200, hit.src + ' (held)');
-      return reply(JSON.stringify({ error: 'flight networks unavailable', detail: errors }), 502);
+      return reply(JSON.stringify({ error: 'flight networks unavailable', colo: colo, detail: errors }), 502);
     }
 
     // Route for a callsign: /route/<callsign>
