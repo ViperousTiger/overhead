@@ -84,7 +84,7 @@ const store = {
    ?lat=..&lon=..                    fixed position instead of GPS
    ?hdg=..                           fixed heading (desktop testing only) */
 if (Q.get('api')) store.set('api', Q.get('api').replace(/\/+$/, ''));
-const API = store.get('api', '');
+const API = store.get('api', 'https://overhead-relay.bowleybox1999.workers.dev');   // Jonathan's own relay, tried first
 const FIXED_HDG = Q.get('hdg') !== null && Q.get('hdg') !== '' ? norm(+Q.get('hdg')) : null;
 
 const RANGES = [5, 10, 20, 40, 80];
@@ -484,7 +484,7 @@ window.addEventListener('popstate', e => show((e.state && e.state.s) || 'home'))
 function paintNote(msg, err) {
   const n = $('note');
   n.className = err ? 'err' : '';
-  n.textContent = msg || (offset ? `North trim ${offset > 0 ? '+' : ''}${Math.round(offset)}\u00b0 saved.` : 'Up / down sets range. Left / right steps through planes. Pinch locks one. (v5)');
+  n.textContent = msg || (offset ? `North trim ${offset > 0 ? '+' : ''}${Math.round(offset)}\u00b0 saved.` : 'Up / down sets range. Left / right steps through planes. Pinch locks one. (v6)');
 }
 function paintCal() {
   const h = heading();
