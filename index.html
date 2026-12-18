@@ -89,7 +89,7 @@ const FIXED_HDG = Q.get('hdg') !== null && Q.get('hdg') !== '' ? norm(+Q.get('hd
 
 const RANGES = [5, 10, 20, 40, 80];
 const CONE = 18;            // half-angle of the "looking at" cone, degrees
-const POLL_MS = 8000;
+const POLL_MS = 12000;
 const STALE_MS = 30000;
 
 /* ---------- state ---------- */
@@ -189,26 +189,43 @@ function relays(direct) {
   ];
 }
 function trafficSources(lat, lon, nm) {
-  const path = `/v2/point/${lat}/${lon}/${nm}`, direct = 'https://api.adsb.lol' + path;
+  // Two independent open networks, each reachable through several public relays.
+  const path = `/v2/point/${lat}/${lon}/${nm}`, lol = 'https://api.adsb.lol' + path;
+  const fi = `https://opendata.adsb.fi/api/v3/lat/${lat}/lon/${lon}/dist/${nm}`;
   const list = API ? [['relay', API + path]] : [];
-  return list.concat([['adsb.lol', direct]], relays(direct));
+  list.push(['adsb.lol', lol], ['adsb.fi', fi]);
+  const a = relays(lol), b = relays(fi);
+  for (let i = 0; i < a.length; i++) list.push([a[i][0] + '/lol', a[i][1]], [b[i][0] + '/fi', b[i][1]]);
+  return list;
 }
+const cool = new Map();      // source name -> time it may be tried again
+let fails = 0, srcErrs = [];
 async function fetchTraffic() {
   // Position is rounded to about 1 km before it leaves the glasses.
   const nm = Math.min(100, Math.max(25, Math.ceil(range * 1.25)));
-  const list = trafficSources(pos.lat.toFixed(2), pos.lon.toFixed(2), nm);
-  for (let k = 0; k < list.length; k++) {
-    const i = (srcIdx + k) % list.length;
+  const list = trafficSources(pos.lat.toFixed(2), pos.lon.toFixed(2), nm), now = Date.now();
+  let order = list.map((_, k) => (srcIdx + k) % list.length);
+  const rested = order.filter(i => !(cool.get(list[i][0]) > now));
+  if (rested.length) order = rested;                           // skip sources that just failed
+  const errs = [];
+  for (const i of order) {
     trying = list[i][0];
     try {
       const j = await getJSON(list[i][1]);
       const ac = j && (j.ac || j.aircraft);
       if (!Array.isArray(ac)) throw new Error('bad payload');
-      ingest(ac); srcIdx = i; srcName = list[i][0]; lastOk = Date.now(); feedErr = ''; trying = '';
+      ingest(ac); srcName = list[i][0]; lastOk = Date.now(); feedErr = ''; trying = ''; fails = 0; srcErrs = [];
+      // Free relays throttle heavy users, so each poll moves on to the next one.
+      srcIdx = API && i === 0 ? 0 : (i + 1) % list.length;
       return;
-    } catch (e) { if (!running) return; }
+    } catch (e) {
+      if (!running) return;
+      const why = e.name === 'AbortError' ? 'timeout' : /^HTTP /.test(e.message) ? e.message.slice(5) : e.message === 'bad payload' ? 'bad reply' : 'blocked';
+      errs.push(list[i][0] + ' ' + why);
+      cool.set(list[i][0], Date.now() + (why === '429' ? 120000 : 300000));
+    }
   }
-  trying = ''; feedErr = 'NO DATA FEED';
+  trying = ''; fails++; srcErrs = errs; feedErr = 'NO DATA FEED';
 }
 function ingest(ac) {
   const now = Date.now(), m = new Map();
@@ -230,7 +247,7 @@ async function poll() {
   clearTimeout(pollTimer);
   if (!running || demo) return;
   if (pos) await fetchTraffic();
-  if (running) pollTimer = setTimeout(poll, POLL_MS);
+  if (running) pollTimer = setTimeout(poll, fails ? Math.min(60000, POLL_MS * 2 ** Math.min(fails, 3)) : POLL_MS);   // back off when feeds fail
 }
 async function lookupRoute(cs) {
   if (demo || !cs || routes.has(cs)) return;
@@ -396,7 +413,7 @@ function draw() {
   else if (!pos) { st = 'FINDING YOU'; sc = C.dim; }
   else if (feedErr && !lastOk) { st = feedErr; sc = C.warn; }
   else if (!lastOk) { st = trying ? 'TRYING ' + trying.toUpperCase() : 'CONNECTING'; sc = C.dim; }
-  else if (stale) { st = 'STALE ' + Math.round((now - lastOk) / 1000) + 'S'; sc = C.warn; }
+  else if (stale) { st = 'FEED PAUSED ' + Math.round((now - lastOk) / 1000) + 'S'; sc = C.warn; }
   else st = vis.length + ' AIRCRAFT';
   text(st, 300, 30, sc, 15, 600, 'center');
 
@@ -423,7 +440,8 @@ function draw() {
   } else {
     const msg = posErr ? 'TURN ON LOCATION FOR THIS APP' : !pos ? 'WAITING FOR LOCATION' : feedErr && !lastOk ? 'COULD NOT REACH A FLIGHT FEED' : !lastOk ? 'LOADING TRAFFIC' : `NOTHING WITHIN ${range} NM`;
     text(msg, 22, 520, C.dim, 20, 600);
-    text(lastOk ? 'UP / DOWN CHANGES RANGE' : feedErr ? 'RETRYING EVERY FEW SECONDS' : '', 22, 552, C.dim, 15, 500);
+    text(lastOk ? 'UP / DOWN CHANGES RANGE' : feedErr ? 'RETRYING, SLOWING DOWN BETWEEN TRIES' : '', 22, 548, C.dim, 15, 500);
+    if (!lastOk && feedErr) { const r = srcErrs.filter(x => x.includes('/')); text(fit(r.slice(0, 3).join(', '), 76), 22, 568, C.dim, 12, 500); text(fit(r.slice(3, 6).join(', '), 76), 22, 584, C.dim, 12, 500); }
   }
   if (srcName && !demo) text('VIA ' + srcName.toUpperCase(), 578, 586, C.dim, 12, 500, 'right');
 }
@@ -466,7 +484,7 @@ window.addEventListener('popstate', e => show((e.state && e.state.s) || 'home'))
 function paintNote(msg, err) {
   const n = $('note');
   n.className = err ? 'err' : '';
-  n.textContent = msg || (offset ? `North trim ${offset > 0 ? '+' : ''}${Math.round(offset)}\u00b0 saved.` : 'Up / down sets range. Left / right steps through planes. Pinch locks one. (v4)');
+  n.textContent = msg || (offset ? `North trim ${offset > 0 ? '+' : ''}${Math.round(offset)}\u00b0 saved.` : 'Up / down sets range. Left / right steps through planes. Pinch locks one. (v5)');
 }
 function paintCal() {
   const h = heading();
