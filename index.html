@@ -87,7 +87,7 @@ if (Q.get('api')) store.set('api', Q.get('api').replace(/\/+$/, ''));
 const API = store.get('api', 'https://overhead-relay.bowleybox1999.workers.dev');   // Jonathan's own relay, tried first
 const FIXED_HDG = Q.get('hdg') !== null && Q.get('hdg') !== '' ? norm(+Q.get('hdg')) : null;
 
-const VERSION = 'V7';
+const VERSION = 'V8';
 const RANGES = [5, 10, 20, 40, 80];
 const CONE = 18;            // half-angle of the "looking at" cone, degrees
 const POLL_MS = 12000;
@@ -163,7 +163,7 @@ function startGeo() {
   if (!navigator.geolocation) { posErr = 'NO LOCATION SERVICE'; return; }
   posErr = '';
   geoId = navigator.geolocation.watchPosition(
-    p => { pos = { lat: p.coords.latitude, lon: p.coords.longitude }; posErr = ''; if (!lastOk && running) poll(); },
+    p => { const first = !pos; pos = { lat: p.coords.latitude, lon: p.coords.longitude }; posErr = ''; if (first && running) poll(); },
     e => { if (!pos) posErr = e.code === 1 ? 'LOCATION NOT ALLOWED' : 'NO LOCATION FIX'; },
     { enableHighAccuracy: true, maximumAge: 15000, timeout: 20000 });
 }
@@ -223,7 +223,7 @@ async function fetchTraffic() {
       if (!running) return;
       const why = e.name === 'AbortError' ? 'timeout' : /^HTTP /.test(e.message) ? e.message.slice(5) : e.message === 'bad payload' ? 'bad reply' : 'blocked';
       errs.push(list[i][0] + ' ' + why);
-      cool.set(list[i][0], Date.now() + (why === '429' ? 120000 : 300000));
+      if (list[i][0] !== 'relay') cool.set(list[i][0], Date.now() + (why === '429' ? 120000 : 300000));   // own relay is always retried
     }
   }
   trying = ''; fails++; srcErrs = errs; feedErr = 'NO DATA FEED';
@@ -244,10 +244,13 @@ function ingest(ac) {
   }
   planes = m;
 }
+let polling = false;
 async function poll() {
+  if (polling) return;                                         // never run two updates at once
   clearTimeout(pollTimer);
   if (!running || demo) return;
-  if (pos) await fetchTraffic();
+  polling = true;
+  try { if (pos) await fetchTraffic(); } finally { polling = false; }
   if (running) pollTimer = setTimeout(poll, fails ? Math.min(60000, POLL_MS * 2 ** Math.min(fails, 3)) : POLL_MS);   // back off when feeds fail
 }
 async function lookupRoute(cs) {
@@ -485,7 +488,7 @@ window.addEventListener('popstate', e => show((e.state && e.state.s) || 'home'))
 function paintNote(msg, err) {
   const n = $('note');
   n.className = err ? 'err' : '';
-  n.textContent = msg || (offset ? `North trim ${offset > 0 ? '+' : ''}${Math.round(offset)}\u00b0 saved.` : 'Up / down sets range. Left / right steps through planes. Pinch locks one. (v7)');
+  n.textContent = msg || (offset ? `North trim ${offset > 0 ? '+' : ''}${Math.round(offset)}\u00b0 saved.` : 'Up / down sets range. Left / right steps through planes. Pinch locks one. (v8)');
 }
 function paintCal() {
   const h = heading();
