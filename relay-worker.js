@@ -40,9 +40,19 @@ async function lookup(key, url) {
 }
 
 export default {
-  async fetch(request) {
+  async fetch(request, env) {
     const url = new URL(request.url), path = url.pathname;
-    if (path === '/') return reply('{"ok":true,"service":"overhead-relay","version":3}');
+    if (path === '/') return reply('{"ok":true,"service":"overhead-relay","version":4}');
+
+    // Compass test readings sent by the glasses, kept for a week so the heading
+    // math can be checked against what the sensors really report.
+    if (path === '/diag') {
+      if (request.method !== 'POST' || !env || !env.DIAG) return reply('{"error":"not available"}', 405);
+      const body = await request.text();
+      if (body.length > 100000 || body.charAt(0) !== '{') return reply('{"error":"rejected"}', 400);
+      await env.DIAG.put('latest', body, { expirationTtl: 604800 });
+      return reply('{"ok":true}');
+    }
 
     // Aircraft near a point: /v2/point/<lat>/<lon>/<radius in nautical miles>
     let m = path.match(/^\/v2\/point\/(-?\d{1,2}(?:\.\d+)?)\/(-?\d{1,3}(?:\.\d+)?)\/(\d{1,3})$/);

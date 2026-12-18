@@ -18,7 +18,11 @@
   body { font-family: var(--mono); display: grid; place-items: center; -webkit-font-smoothing: antialiased; }
   .screen { display: none; width: min(100vw, 100vh); height: min(100vw, 100vh); }
   .screen.on { display: flex; }
-  #home, #cal { flex-direction: column; justify-content: center; gap: 4.2%; padding: 9%; }
+  #home, #cal, #diag { flex-direction: column; justify-content: center; gap: 4.2%; padding: 9%; }
+  #home { gap: 3%; }
+  #diagText { font-size: clamp(22px, 6.4vmin, 38px); font-weight: 700; color: #fff; line-height: 1.25; min-height: 5em; }
+  #diagStep { color: var(--amber); font-weight: 700; letter-spacing: .1em; }
+  #diagRaw { color: var(--info); font-variant-numeric: tabular-nums; }
   h1 { margin: 0; font-size: clamp(30px, 9vmin, 54px); letter-spacing: .18em; color: var(--scope); font-weight: 700; }
   p { margin: 0; font-size: clamp(14px, 3.5vmin, 21px); line-height: 1.4; color: var(--dim); }
   p b { color: #fff; font-weight: 600; }
@@ -47,6 +51,7 @@
     <button id="bStart">Start radar</button>
     <button id="bCal">Set north</button>
     <button id="bDemo">Demo (simulated traffic)</button>
+    <button id="bDiag">Compass test</button>
   </div>
   <p id="note" role="status"></p>
 </main>
@@ -58,6 +63,13 @@
   <p>Turn left: the number should go <b>down</b>. If it goes up, press down to swap direction.</p>
   <p>Left / right trims 5&deg;. Up resets.</p>
   <p id="calRaw" style="font-size:clamp(12px,2.9vmin,17px)"></p>
+</main>
+
+<main id="diag" class="screen">
+  <p id="diagStep">COMPASS TEST</p>
+  <div id="diagText">Starting</div>
+  <p id="diagRaw"></p>
+  <p id="diagHint">Pinch when you are in position.</p>
 </main>
 
 <main id="radar" class="screen">
@@ -87,7 +99,7 @@ if (Q.get('api')) store.set('api', Q.get('api').replace(/\/+$/, ''));
 const API = store.get('api', 'https://overhead-relay.bowleybox1999.workers.dev');   // Jonathan's own relay, tried first
 const FIXED_HDG = Q.get('hdg') !== null && Q.get('hdg') !== '' ? norm(+Q.get('hdg')) : null;
 
-const VERSION = 'V9';
+const VERSION = 'V10';
 const RANGES = [5, 10, 20, 40, 80];
 const CONE = 18;            // half-angle of the "looking at" cone, degrees
 const POLL_MS = 12000;
@@ -109,18 +121,29 @@ let geoId = null, pollTimer = null, drawTimer = null, ctl = null;
 const routes = new Map();
 
 /* ---------- orientation ---------- */
-// Heading comes from the compass angle alone. Tilt (looking up or down) is ignored
-// on purpose so the scope only turns when the head turns left or right.
-function facing(a) { return norm(360 - a); }
+// Turns the device rotation (alpha/beta/gamma) into the compass bearing of where
+// the wearer is facing. Uses the top edge when the device lies flat and the
+// back face when it is upright.
+let useBack = false;
+function facing(a, b, g) {
+  const A = a * D2R, B = b * D2R, G = g * D2R;
+  const cA = Math.cos(A), sA = Math.sin(A), cB = Math.cos(B), sB = Math.sin(B), cG = Math.cos(G), sG = Math.sin(G);
+  const up = Math.abs(sB);
+  if (up > 0.72) useBack = true; else if (up < 0.5) useBack = false;
+  const e = useBack ? -(cG * sA * sB + cA * sG) : -cB * sA;
+  const n = useBack ? -(sA * sG - cA * cG * sB) : cA * cB;
+  return norm(Math.atan2(e, n) * R2D);
+}
 let rawEv = null, geoDiag = '';
 function onOrientation(ev) {
   rawEv = { a: ev.alpha, b: ev.beta, g: ev.gamma, abs: ev.absolute === true || ev.type === 'deviceorientationabsolute', wk: ev.webkitCompassHeading };
+  if (screen === 'diag') diagSample(ev.type === 'deviceorientationabsolute' ? 1 : 0);
   let h = null, abs = false;
   if (typeof ev.webkitCompassHeading === 'number' && !isNaN(ev.webkitCompassHeading)) { h = ev.webkitCompassHeading; abs = true; }
   else if (typeof ev.alpha === 'number' && ev.alpha !== null) {
     abs = ev.absolute === true || ev.type === 'deviceorientationabsolute';
     if (sawAbsoluteEvent && !abs) return;       // prefer the absolute stream once it exists
-    h = facing(ev.alpha);
+    h = facing(ev.alpha, ev.beta || 0, ev.gamma || 0);
   }
   if (h === null) return;
   if (abs) sawAbsoluteEvent = true;
@@ -148,6 +171,59 @@ function stopOrientation() {
 }
 const sensed = () => flip ? norm(-rawHdg) : rawHdg;
 const heading = () => FIXED_HDG !== null ? FIXED_HDG : rawHdg === null ? null : norm(sensed() + offset);
+
+/* ---------- compass test: records raw sensor readings through a few poses ---------- */
+const DIAG_STEPS = [
+  'Look straight ahead at the horizon and hold still.',
+  'Turn your whole body a quarter turn to the RIGHT. Keep looking at the horizon.',
+  'Turn back to where you started.',
+  'Keep facing that way and look UP toward the sky.',
+  'Look level again, then tip your head toward your RIGHT shoulder.',
+];
+let diagRec = null;
+const r1 = v => typeof v === 'number' ? Math.round(v * 10) / 10 : null;
+function diagStart() {
+  diagRec = { step: 0, t0: Date.now(), last: 0, marks: [], samples: [], state: 'run' };
+  paintDiag();
+}
+function diagSample(isAbsEvent) {
+  const d = diagRec; if (!d || d.state !== 'run' || !rawEv) return;
+  const t = Date.now() - d.t0;
+  if (t - d.last >= 80 && d.samples.length < 900) { d.last = t; d.samples.push([t, r1(rawEv.a), r1(rawEv.b), r1(rawEv.g), rawEv.abs ? 1 : 0, isAbsEvent]); }
+  $('diagRaw').textContent = `a ${r1(rawEv.a)}  b ${r1(rawEv.b)}  g ${r1(rawEv.g)}`;
+}
+function paintDiag() {
+  const d = diagRec; if (!d) return;
+  if (d.state === 'run') {
+    $('diagStep').textContent = `COMPASS TEST  ${d.step + 1} OF ${DIAG_STEPS.length}`;
+    $('diagText').textContent = DIAG_STEPS[d.step];
+    $('diagHint').textContent = rawEv ? 'Pinch when you are in position.' : 'Waiting for the motion sensor. Pinch anyway if this does not change.';
+  } else {
+    $('diagStep').textContent = 'COMPASS TEST';
+    $('diagText').textContent = d.state === 'sending' ? 'Sending readings' : d.state === 'sent' ? 'Sent. Tell Claude the compass test is done.' : 'Could not send the readings: ' + d.err;
+    $('diagHint').textContent = d.state === 'sending' ? '' : 'Back returns to the menu.';
+  }
+}
+async function diagNext() {
+  const d = diagRec; if (!d || d.state !== 'run') return;
+  d.marks.push({ step: d.step + 1, t: Date.now() - d.t0, a: rawEv ? r1(rawEv.a) : null, b: rawEv ? r1(rawEv.b) : null, g: rawEv ? r1(rawEv.g) : null });
+  if (++d.step < DIAG_STEPS.length) { paintDiag(); return; }
+  d.state = 'sending'; paintDiag();
+  const payload = {
+    app: VERSION, when: new Date().toISOString(), ua: navigator.userAgent,
+    view: [window.innerWidth, window.innerHeight, window.devicePixelRatio, (window.screen && window.screen.orientation && window.screen.orientation.angle)],
+    absEventSupported: 'ondeviceorientationabsolute' in window, sawAbsolute: sawAbsoluteEvent,
+    sensorApis: { AbsoluteOrientationSensor: typeof window.AbsoluteOrientationSensor, RelativeOrientationSensor: typeof window.RelativeOrientationSensor, Magnetometer: typeof window.Magnetometer },
+    steps: DIAG_STEPS, marks: d.marks, samples: d.samples,
+  };
+  try {
+    if (!API) throw new Error('no relay set');
+    const r = await fetch(API + '/diag', { method: 'POST', body: JSON.stringify(payload) });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    d.state = 'sent';
+  } catch (e) { d.state = 'failed'; d.err = (e && e.message) || 'network'; }
+  paintDiag();
+}
 
 /* ---------- position ---------- */
 function startGeo() {
@@ -562,9 +638,9 @@ window.addEventListener('resize', () => { if (screen === 'radar' && running) dra
 let lastHomeBtn = 'bStart';
 function show(s) {
   if (screen === 'radar' && s !== 'radar') stopRadar();
-  if (screen === 'cal' && s !== 'cal') stopOrientation();
+  if ((screen === 'cal' && s !== 'cal') || (screen === 'diag' && s !== 'diag')) { stopOrientation(); diagRec = null; }
   screen = s;
-  for (const id of ['home', 'cal', 'radar']) $(id).classList.toggle('on', id === s);
+  for (const id of ['home', 'cal', 'diag', 'radar']) $(id).classList.toggle('on', id === s);
   if (s === 'home') { paintNote(); $(lastHomeBtn).focus(); }
   if (s === 'radar') cv.focus();
   if (s === 'cal') paintCal();
@@ -581,7 +657,7 @@ window.addEventListener('popstate', e => {
 function paintNote(msg, err) {
   const n = $('note');
   n.className = err ? 'err' : '';
-  n.textContent = msg || (offset ? `North trim ${offset > 0 ? '+' : ''}${Math.round(offset)}\u00b0 saved.` : 'Up / down sets range. Left / right steps through planes. Pinch opens photo and details. (v9)');
+  n.textContent = msg || (offset ? `North trim ${offset > 0 ? '+' : ''}${Math.round(offset)}\u00b0 saved.` : 'Up / down sets range. Left / right steps through planes. Pinch opens photo and details. (v10)');
 }
 function paintCal() {
   const h = heading();
@@ -603,7 +679,9 @@ $('bCal').addEventListener('click', () => {
     { enableHighAccuracy: true, maximumAge: 15000, timeout: 20000 });
 });
 
-const homeBtns = ['bStart', 'bCal', 'bDemo'];
+$('bDiag').addEventListener('click', () => { lastHomeBtn = 'bDiag'; open('diag'); startOrientation(true); diagStart(); });
+
+const homeBtns = ['bStart', 'bCal', 'bDemo', 'bDiag'];
 window.addEventListener('keydown', e => {
   const k = e.key;
   if (k === 'Escape' || k === 'Backspace') { if (screen !== 'home') { e.preventDefault(); history.back(); } return; }   // desktop only
@@ -616,6 +694,7 @@ window.addEventListener('keydown', e => {
     }
     return;                                                     // Enter / pinch clicks the focused button natively
   }
+  if (screen === 'diag') { if (k === 'Enter' || k === ' ') { e.preventDefault(); diagNext(); } return; }
   if (screen === 'cal') {
     if (k === 'Enter' || k === ' ') { e.preventDefault(); if (rawHdg !== null) { offset = diff(0, sensed()); store.set('offset', offset); } }
     else if (k === 'ArrowLeft') { e.preventDefault(); offset = diff(offset - 5, 0); store.set('offset', offset); }
