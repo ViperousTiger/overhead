@@ -55,7 +55,7 @@
   <p>Face <b>true north</b>, then pinch.</p>
   <div id="calHdg">---</div>
   <p id="calState" role="status">Waiting for compass</p>
-  <p>Turn left: the number should go <b>down</b>. If it goes up, press down to reverse it.</p>
+  <p>Turn left: the number should go <b>down</b>. If it goes up, press down to swap direction.</p>
   <p>Left / right trims 5&deg;. Up resets.</p>
 </main>
 
@@ -96,7 +96,7 @@ let screen = 'home';
 let demo = false, running = false;
 let range = store.get('range', 20);
 let offset = store.get('offset', 0);
-let flip = store.get('flip', false);   // reverses turn direction if the sensor is mounted mirrored
+let flip = store.get('mirror', true);   // these glasses report turns mirrored, so mirroring is the default
 let rawHdg = null, hdgAbsolute = false, sawAbsoluteEvent = false, useBack = false;
 let pos = null, posErr = '';
 let planes = new Map();
@@ -463,12 +463,12 @@ window.addEventListener('popstate', e => show((e.state && e.state.s) || 'home'))
 function paintNote(msg, err) {
   const n = $('note');
   n.className = err ? 'err' : '';
-  n.textContent = msg || (offset ? `North trim ${offset > 0 ? '+' : ''}${Math.round(offset)}\u00b0 saved.` : 'Up / down sets range. Left / right steps through planes. Pinch locks one.');
+  n.textContent = msg || (offset ? `North trim ${offset > 0 ? '+' : ''}${Math.round(offset)}\u00b0 saved.` : 'Up / down sets range. Left / right steps through planes. Pinch locks one. (v3)');
 }
 function paintCal() {
   const h = heading();
   $('calHdg').textContent = h === null ? '---' : String(Math.round(h) % 360).padStart(3, '0') + '\u00b0';
-  $('calState').textContent = rawHdg === null ? 'Waiting for compass' : (hdgAbsolute ? 'Compass live' : 'Relative compass: set north each session') + (flip ? '  (reversed)' : '') + (offset ? `  (trim ${offset > 0 ? '+' : ''}${Math.round(offset)}\u00b0)` : '');
+  $('calState').textContent = rawHdg === null ? 'Waiting for compass' : (hdgAbsolute ? 'Compass live' : 'Relative compass: set north each session') + (flip ? '' : '  (direction swapped)') + (offset ? `  (trim ${offset > 0 ? '+' : ''}${Math.round(offset)}\u00b0)` : '');
 }
 
 $('bStart').addEventListener('click', () => { lastHomeBtn = 'bStart'; open('radar'); startRadar(false, true); });
@@ -492,8 +492,8 @@ window.addEventListener('keydown', e => {
     if (k === 'Enter' || k === ' ') { e.preventDefault(); if (rawHdg !== null) { offset = diff(0, sensed()); store.set('offset', offset); } }
     else if (k === 'ArrowLeft') { e.preventDefault(); offset = diff(offset - 5, 0); store.set('offset', offset); }
     else if (k === 'ArrowRight') { e.preventDefault(); offset = diff(offset + 5, 0); store.set('offset', offset); }
-    else if (k === 'ArrowUp') { e.preventDefault(); offset = 0; flip = false; store.set('offset', 0); store.set('flip', false); }
-    else if (k === 'ArrowDown') { e.preventDefault(); flip = !flip; store.set('flip', flip); }
+    else if (k === 'ArrowUp') { e.preventDefault(); offset = 0; flip = true; store.set('offset', 0); store.set('mirror', true); }
+    else if (k === 'ArrowDown') { e.preventDefault(); flip = !flip; store.set('mirror', flip); }
     else return;
     paintCal(); return;
   }
