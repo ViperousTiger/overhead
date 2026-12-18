@@ -27,10 +27,22 @@ async function get(url) {
   return body;
 }
 
+// Routes, airframes and photos rarely change, so answers are kept for an hour.
+const facts = new Map();
+async function lookup(key, url) {
+  const hit = facts.get(key);
+  if (hit && Date.now() - hit.t < 3600000) return reply(hit.body, hit.status);
+  let body, status = 200;
+  try { body = await get(url); } catch (e) { body = JSON.stringify({ response: 'not found', detail: e.message }); status = 404; }
+  if (facts.size > 500) facts.clear();
+  if (status === 200 || /HTTP 404/.test(body)) facts.set(key, { t: Date.now(), body: body, status: status });
+  return reply(body, status);
+}
+
 export default {
   async fetch(request) {
     const url = new URL(request.url), path = url.pathname;
-    if (path === '/') return reply('{"ok":true,"service":"overhead-relay","version":2}');
+    if (path === '/') return reply('{"ok":true,"service":"overhead-relay","version":3}');
 
     // Aircraft near a point: /v2/point/<lat>/<lon>/<radius in nautical miles>
     let m = path.match(/^\/v2\/point\/(-?\d{1,2}(?:\.\d+)?)\/(-?\d{1,3}(?:\.\d+)?)\/(\d{1,3})$/);
@@ -52,10 +64,15 @@ export default {
 
     // Route for a callsign: /route/<callsign>
     m = path.match(/^\/route\/([A-Za-z0-9]{2,8})$/);
-    if (m) {
-      try { return reply(await get('https://api.adsbdb.com/v0/callsign/' + m[1].toUpperCase())); }
-      catch (e) { return reply('{"response":"unknown callsign"}', 404); }
-    }
+    if (m) return lookup(path, 'https://api.adsbdb.com/v0/callsign/' + m[1].toUpperCase());
+
+    // Airframe details for an aircraft's hex code: /aircraft/<hex>
+    m = path.match(/^\/aircraft\/([A-Fa-f0-9]{6})$/);
+    if (m) return lookup(path, 'https://api.adsbdb.com/v0/aircraft/' + m[1].toLowerCase());
+
+    // Photo of an aircraft by hex code: /photo/<hex>
+    m = path.match(/^\/photo\/([A-Fa-f0-9]{6})$/);
+    if (m) return lookup(path, 'https://api.planespotters.net/pub/photos/hex/' + m[1].toLowerCase());
 
     return reply('{"error":"not found"}', 404);
   },

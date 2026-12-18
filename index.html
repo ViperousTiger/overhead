@@ -87,7 +87,7 @@ if (Q.get('api')) store.set('api', Q.get('api').replace(/\/+$/, ''));
 const API = store.get('api', 'https://overhead-relay.bowleybox1999.workers.dev');   // Jonathan's own relay, tried first
 const FIXED_HDG = Q.get('hdg') !== null && Q.get('hdg') !== '' ? norm(+Q.get('hdg')) : null;
 
-const VERSION = 'V8';
+const VERSION = 'V9';
 const RANGES = [5, 10, 20, 40, 80];
 const CONE = 18;            // half-angle of the "looking at" cone, degrees
 const POLL_MS = 12000;
@@ -99,27 +99,19 @@ let demo = false, running = false;
 let range = store.get('range', 20);
 let offset = store.get('offset', 0);
 let flip = store.get('mirror', true);   // these glasses report turns mirrored, so mirroring is the default
-let rawHdg = null, hdgAbsolute = false, sawAbsoluteEvent = false, useBack = false;
+let rawHdg = null, hdgAbsolute = false, sawAbsoluteEvent = false;
 let pos = null, posErr = '';
 let planes = new Map();
 let lastOk = 0, feedErr = '', srcIdx = 0, srcName = '', trying = '';
 let lockHex = null, autoHex = null;
+let detail = false, detailSnap = null;   // detail page for one aircraft
 let geoId = null, pollTimer = null, drawTimer = null, ctl = null;
 const routes = new Map();
 
 /* ---------- orientation ---------- */
-// Turns the device rotation (alpha/beta/gamma) into the compass bearing of where
-// the wearer is facing. Uses the top edge when the device lies flat and the
-// back face when it is upright, so it works for either sensor mounting.
-function facing(a, b, g) {
-  const A = a * D2R, B = b * D2R, G = g * D2R;
-  const cA = Math.cos(A), sA = Math.sin(A), cB = Math.cos(B), sB = Math.sin(B), cG = Math.cos(G), sG = Math.sin(G);
-  const up = Math.abs(sB);
-  if (up > 0.72) useBack = true; else if (up < 0.5) useBack = false;
-  const e = useBack ? -(cG * sA * sB + cA * sG) : -cB * sA;
-  const n = useBack ? -(sA * sG - cA * cG * sB) : cA * cB;
-  return norm(Math.atan2(e, n) * R2D);
-}
+// Heading comes from the compass angle alone. Tilt (looking up or down) is ignored
+// on purpose so the scope only turns when the head turns left or right.
+function facing(a) { return norm(360 - a); }
 let rawEv = null, geoDiag = '';
 function onOrientation(ev) {
   rawEv = { a: ev.alpha, b: ev.beta, g: ev.gamma, abs: ev.absolute === true || ev.type === 'deviceorientationabsolute', wk: ev.webkitCompassHeading };
@@ -128,7 +120,7 @@ function onOrientation(ev) {
   else if (typeof ev.alpha === 'number' && ev.alpha !== null) {
     abs = ev.absolute === true || ev.type === 'deviceorientationabsolute';
     if (sawAbsoluteEvent && !abs) return;       // prefer the absolute stream once it exists
-    h = facing(ev.alpha, ev.beta || 0, ev.gamma || 0);
+    h = facing(ev.alpha);
   }
   if (h === null) return;
   if (abs) sawAbsoluteEvent = true;
@@ -261,20 +253,58 @@ async function lookupRoute(cs) {
   for (const [, url] of list) {
     try {
       const j = await getJSON(url);
-      if (j === null) return;                                   // feed says: unknown callsign
+      if (j === null) { routes.set(cs, false); return; }       // feed says: unknown callsign
       const f = j.response && j.response.flightroute;
       if (f && f.origin && f.destination) {
-        routes.set(cs, {
-          from: f.origin.iata_code || f.origin.icao_code || '?', to: f.destination.iata_code || f.destination.icao_code || '?',
-          airline: (f.airline && f.airline.name) || '',
-        });
-      }
+        const ap = x => ({ code: x.iata_code || x.icao_code || '?', city: x.municipality || x.name || '', lat: x.latitude, lon: x.longitude });
+        routes.set(cs, { o: ap(f.origin), d: ap(f.destination), from: ap(f.origin).code, to: ap(f.destination).code, airline: (f.airline && f.airline.name) || '' });
+      } else routes.set(cs, false);
       return;
     } catch (e) {}
   }
+  routes.set(cs, false);                                        // nothing found
+}
+
+// Flight-number routes come from a public schedule database and are sometimes out
+// of date. A route is only shown as fact when the plane is roughly between its ends.
+const gcNm = (a, b) => { const p1 = a.lat * D2R, p2 = b.lat * D2R, dl = (b.lon - a.lon) * D2R; return Math.acos(Math.min(1, Math.sin(p1) * Math.sin(p2) + Math.cos(p1) * Math.cos(p2) * Math.cos(dl))) * R2D * 60; };
+function routeFits(rt, p) {
+  if (!rt || !rt.o || typeof rt.o.lat !== 'number' || typeof rt.d.lat !== 'number') return true;
+  const leg = gcNm(rt.o, rt.d);
+  return gcNm(rt.o, p) + gcNm(p, rt.d) <= leg * 1.35 + 120;
+}
+const info = new Map();
+async function lookupInfo(p) {
+  if (info.has(p.hex)) return;
+  const rec = { photo: demo || p.hex[0] === '~' ? 'none' : 'loading' };
+  info.set(p.hex, rec);
+  if (rec.photo === 'none') return;
+  const hex = encodeURIComponent(p.hex);
+  let spare = null;
+  if (API) {
+    try {
+      const j = await getJSON(API + '/aircraft/' + hex), a = j && j.response && j.response.aircraft;
+      if (a) { rec.type = a.type || ''; rec.maker = a.manufacturer || ''; rec.reg = a.registration || ''; rec.owner = a.registered_owner || ''; spare = a.url_photo_thumbnail || a.url_photo || null; }
+    } catch (e) {}
+  }
+  let src = null, credit = '';
+  for (const url of ['https://api.planespotters.net/pub/photos/hex/' + hex].concat(API ? [API + '/photo/' + hex] : [])) {
+    try {
+      const j = await getJSON(url), ph = j && j.photos && j.photos[0];
+      if (ph) { src = (ph.thumbnail_large || ph.thumbnail || {}).src || null; credit = (ph.photographer ? ph.photographer + ' / ' : '') + 'planespotters.net'; }
+      if (j) break;
+    } catch (e) {}
+  }
+  if (!src && spare) { src = spare; credit = 'airport-data.com'; }
+  if (!src) { rec.photo = 'none'; return; }
+  const img = new Image();
+  img.onload = () => { rec.photo = 'ok'; };
+  img.onerror = () => { rec.photo = 'none'; };
+  rec.img = img; rec.credit = credit; img.src = src;
 }
 
 /* ---------- demo traffic (clearly labelled on screen) ---------- */
+const DEMO_CITY = { DEN: 'Denver', STL: 'St. Louis', CLT: 'Charlotte', LAX: 'Los Angeles', SDF: 'Louisville', MSP: 'Minneapolis', ATL: 'Atlanta', MEM: 'Memphis', ORD: 'Chicago' };
 function loadDemo() {
   const base = pos || { lat: 38.75, lon: -90.37 }; pos = base;
   const now = Date.now(), m = new Map();
@@ -282,7 +312,7 @@ function loadDemo() {
     const lat = base.lat + dist * Math.cos(brg * D2R) / 60;
     const lon = base.lon + dist * Math.sin(brg * D2R) / (60 * Math.cos(base.lat * D2R));
     m.set(hex, { hex, cs, reg: '', type, desc, alt, ground: false, gs, track, vr, lat, lon, t0: now });
-    if (from) routes.set(cs, { from, to, airline });
+    if (from) routes.set(cs, { from, to, airline, o: { code: from, city: DEMO_CITY[from] || '' }, d: { code: to, city: DEMO_CITY[to] || '' } });
   };
   mk('d01', 'SWA1482', 'B738', 'BOEING 737-800', 8, 9.5, 11200, 310, 215, -1400, 'DEN', 'STL', 'Southwest Airlines');
   mk('d02', 'AAL2207', 'A321', 'AIRBUS A-321', 52, 16, 34000, 455, 265, 0, 'CLT', 'LAX', 'American Airlines');
@@ -331,7 +361,7 @@ function chooseAuto(vis, haveHdg) {
 
 /* ---------- drawing ---------- */
 const cv = $('cv'), g = cv.getContext('2d');
-const C = { scope: '#3dff8a', amber: '#ffb000', info: '#7fe9ff', warn: '#ff5a4d', dim: '#8a959e', white: '#ffffff' };
+const C = { scope: '#3dff8a', amber: '#ffb000', info: '#7fe9ff', warn: '#ff5a4d', dim: '#8a959e', white: '#ffffff', surfaceHi: '#2b3138' };
 const CX = 300, CY = 248, RR = 196;
 function fitCanvas() {
   const size = Math.min(window.innerWidth, window.innerHeight) || 600;
@@ -351,11 +381,12 @@ function draw() {
   fitCanvas();
   const now = Date.now(), hdg = heading(), haveHdg = hdg !== null, rot = haveHdg ? hdg : 0;
   const vis = visible(now, rot);
-  if (lockHex && !vis.some(v => v.p.hex === lockHex)) lockHex = null;   // left range or dropped off the feed
+  if (lockHex && !detail && !vis.some(v => v.p.hex === lockHex)) lockHex = null;   // left range or dropped off the feed
   const target = lockHex ? vis.find(v => v.p.hex === lockHex) : chooseAuto(vis, haveHdg);
   if (!lockHex) autoHex = target ? target.p.hex : null;
   if (target) lookupRoute(target.p.cs);
   const stale = !demo && lastOk && now - lastOk > STALE_MS;
+  if (detail) { drawDetail(target, haveHdg, stale); return; }
 
   g.clearRect(0, 0, 600, 600);
   g.lineCap = 'round';
@@ -428,7 +459,8 @@ function draw() {
     text(fit(name(p), 9), 22, 506, C.amber, 38, 700);
     text(p.type || '', 578, 496, C.info, 24, 600, 'right');
     text(lockHex ? 'LOCKED' : 'IN VIEW', 578, 518, lockHex ? C.amber : C.dim, 13, 600, 'right');
-    const line2 = rt ? `${rt.from} \u2192 ${rt.to}${rt.airline ? '  ' + rt.airline : ''}` : (p.desc || (p.reg && p.cs ? p.reg : ''));
+    text('PINCH: PHOTO + DETAILS', 578, 561, C.dim, 12, 600, 'right');
+    const line2 = rt && routeFits(rt, p) ? `${rt.from} \u2192 ${rt.to}${rt.airline ? '  ' + rt.airline : ''}` : (p.desc || (rt && rt.airline) || (p.reg && p.cs ? p.reg : ''));
     text(fit(line2, 40), 22, 535, C.white, 19, 500);
     const arrow = p.vr > 300 ? ' \u2191' : p.vr < -300 ? ' \u2193' : '';
     text(`${fmtAlt(p)}${arrow}   ${Math.round(p.gs)} KT   ${target.dist.toFixed(1)} NM`, 22, 561, C.info, 19, 600);
@@ -450,10 +482,65 @@ function draw() {
   text(VERSION + (srcName && !demo ? '  VIA ' + srcName.toUpperCase() : ''), 578, 598, C.dim, 11, 500, 'right');
 }
 
+function drawDetail(target, haveHdg, stale) {
+  if (target) detailSnap = target;
+  const v = target || detailSnap;
+  g.clearRect(0, 0, 600, 600);
+  if (!v) { text('NO AIRCRAFT SELECTED', 300, 300, C.dim, 20, 600, 'center'); return; }
+  const p = v.p, inf = info.get(p.hex) || {}, rt = routes.get(p.cs);
+  lookupInfo(p);
+  // photo
+  const X = 22, Y = 14, W = 556, H = 280;
+  g.save(); g.beginPath();
+  if (g.roundRect) g.roundRect(X, Y, W, H, 14); else g.rect(X, Y, W, H);
+  g.clip();
+  g.fillStyle = '#15181c'; g.fillRect(X, Y, W, H);
+  if (inf.photo === 'ok' && inf.img && inf.img.naturalWidth) {
+    const k = Math.max(W / inf.img.naturalWidth, H / inf.img.naturalHeight), w = inf.img.naturalWidth * k, h = inf.img.naturalHeight * k;
+    g.drawImage(inf.img, X + (W - w) / 2, Y + (H - h) / 2, w, h);
+  } else {
+    text(p.type || 'AIRCRAFT', 300, Y + H / 2 + 6, C.surfaceHi, 84, 700, 'center');
+    text(demo ? 'NO PHOTOS IN DEMO' : inf.photo === 'none' ? 'NO PHOTO ON FILE' : 'FINDING A PHOTO', 300, Y + H - 22, C.dim, 15, 600, 'center');
+  }
+  g.restore();
+  if (inf.photo === 'ok' && inf.credit) text(fit('PHOTO: ' + inf.credit.toUpperCase(), 60), 578, Y + H + 15, C.dim, 11, 500, 'right');
+
+  // identity
+  text(fit(name(p), 9), 22, 345, C.amber, 36, 700);
+  text(p.type || '', 578, 337, C.info, 24, 600, 'right');
+  const model = ((inf.maker ? inf.maker + ' ' : '') + (inf.type || '')).trim() || p.desc || '';
+  text(fit(model.toUpperCase(), 44), 22, 372, C.white, 18, 600);
+  const reg = inf.reg || p.reg, owner = inf.owner || p.op || (rt && rt.airline) || '';
+  text(fit([reg ? 'REG ' + reg : '', owner].filter(Boolean).join('   '), 46), 22, 397, C.dim, 17, 500);
+
+  // route
+  if (rt && rt.o) {
+    const sure = routeFits(rt, p), place = a => fit((a.city ? a.city + ' ' : '') + '(' + a.code + ')', 34);
+    text('FROM', 22, 432, C.dim, 15, 600); text(place(rt.o), 84, 432, sure ? C.white : C.dim, 19, 600);
+    text('TO', 22, 459, C.dim, 15, 600); text(place(rt.d), 84, 459, sure ? C.white : C.dim, 19, 600);
+    if (!sure) text('USUAL ROUTE FOR THIS FLIGHT NUMBER, MAY NOT BE TODAY\'S', 22, 479, C.warn, 12, 600);
+  } else {
+    text(rt === null && !demo ? 'LOOKING UP ROUTE' : 'NO ROUTE ON FILE (COMMON FOR PRIVATE AND MILITARY)', 22, 442, C.dim, 15, 600);
+  }
+
+  // live
+  g.strokeStyle = C.scope; g.globalAlpha = 0.35; g.lineWidth = 1; g.beginPath(); g.moveTo(22, 492); g.lineTo(578, 492); g.stroke(); g.globalAlpha = 1;
+  if (target) {
+    const arrow = p.vr > 300 ? ' \u2191' : p.vr < -300 ? ' \u2193' : '';
+    text(`${fmtAlt(p)}${arrow}   ${Math.round(p.gs)} KT   ${target.dist.toFixed(1)} NM`, 22, 522, stale ? C.dim : C.info, 20, 600);
+    const el = p.alt !== null ? Math.round(Math.atan2(p.alt / 6076, Math.max(0.05, target.dist)) * R2D) : null;
+    text((haveHdg ? turn(target.rel) : 'BEARING ' + String(Math.round(target.brg)).padStart(3, '0') + '\u00b0') + (el !== null ? `   ${el}\u00b0 UP` : ''), 22, 550, C.scope, 18, 600);
+  } else {
+    text('OUT OF RANGE OR NO LONGER REPORTING', 22, 522, C.warn, 17, 600);
+  }
+  text('LEFT / RIGHT: NEXT PLANE     BACK: RADAR', 22, 586, C.dim, 12, 600);
+  text(VERSION + (demo ? '  DEMO' : ''), 578, 598, demo ? C.amber : C.dim, 11, 500, 'right');
+}
+
 /* ---------- run control ---------- */
 function loop() { clearTimeout(drawTimer); if (!running || document.hidden) return; draw(); drawTimer = setTimeout(loop, 80); }
 async function startRadar(asDemo, askPermission) {
-  demo = asDemo; running = true; lockHex = autoHex = null; feedErr = ''; lastOk = 0; srcName = ''; planes = new Map();
+  demo = asDemo; running = true; lockHex = autoHex = null; detail = false; detailSnap = null; feedErr = ''; lastOk = 0; srcName = ''; planes = new Map();
   await startOrientation(askPermission);
   if (demo) loadDemo(); else { startGeo(); poll(); }
   loop();
@@ -483,12 +570,18 @@ function show(s) {
   if (s === 'cal') paintCal();
 }
 function open(s) { history.pushState({ s }, ''); show(s); }
-window.addEventListener('popstate', e => show((e.state && e.state.s) || 'home'));
+window.addEventListener('popstate', e => {
+  const wasDetail = detail;
+  detail = !!(e.state && e.state.detail);
+  if (wasDetail && !detail) { lockHex = null; detailSnap = null; }       // leaving details returns to look-to-identify
+  show((e.state && e.state.s) || 'home');
+  if (screen === 'radar' && running) draw();
+});
 
 function paintNote(msg, err) {
   const n = $('note');
   n.className = err ? 'err' : '';
-  n.textContent = msg || (offset ? `North trim ${offset > 0 ? '+' : ''}${Math.round(offset)}\u00b0 saved.` : 'Up / down sets range. Left / right steps through planes. Pinch locks one. (v8)');
+  n.textContent = msg || (offset ? `North trim ${offset > 0 ? '+' : ''}${Math.round(offset)}\u00b0 saved.` : 'Up / down sets range. Left / right steps through planes. Pinch opens photo and details. (v9)');
 }
 function paintCal() {
   const h = heading();
@@ -535,6 +628,7 @@ window.addEventListener('keydown', e => {
   // radar
   if (k === 'ArrowUp' || k === 'ArrowDown') {
     e.preventDefault();
+    if (detail) return;
     const i = Math.max(0, RANGES.indexOf(range)), j = Math.min(RANGES.length - 1, Math.max(0, i + (k === 'ArrowUp' ? 1 : -1)));
     if (j !== i) { range = RANGES[j]; store.set('range', range); if (!demo && pos) poll(); }
   } else if (k === 'ArrowLeft' || k === 'ArrowRight') {
@@ -548,7 +642,11 @@ window.addEventListener('keydown', e => {
     lockHex = vis[i].p.hex;
   } else if (k === 'Enter' || k === ' ') {
     e.preventDefault();
-    lockHex = lockHex ? null : autoHex;
+    if (detail) { history.back(); return; }
+    const pick = lockHex || autoHex;
+    if (!pick) return;
+    lockHex = pick; detail = true; detailSnap = null;
+    history.pushState({ s: 'radar', detail: true }, '');
   } else return;
   draw();
 });
