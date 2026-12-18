@@ -99,7 +99,7 @@ if (Q.get('api')) store.set('api', Q.get('api').replace(/\/+$/, ''));
 const API = store.get('api', 'https://overhead-relay.bowleybox1999.workers.dev');   // Jonathan's own relay, tried first
 const FIXED_HDG = Q.get('hdg') !== null && Q.get('hdg') !== '' ? norm(+Q.get('hdg')) : null;
 
-const VERSION = 'V11';
+const VERSION = 'V12';
 const RANGES = [5, 10, 20, 40, 80];
 const CONE = 18;            // half-angle of the "looking at" cone, degrees
 const POLL_MS = 12000;
@@ -110,8 +110,8 @@ let screen = 'home';
 let demo = false, running = false;
 let range = store.get('range', 20);
 let offset = store.get('offset', 0);
-let hmode = store.get('hmode', 0);        // heading source: 0 auto, 1 auto reversed, 2 angle only, 3 angle reversed
-let gOff = 0;                             // north offset for the turn sensor, which starts fresh each session
+let hmode = store.get('hmode2', 0);       // heading source: 0 auto, 1 auto reversed, 2 turn sensor, 3 angle
+const sOff = { O: 0, T: 0 };              // north offsets for the session-based sensors, fresh each session
 let rawHdg = null, hdgAbsolute = false, sawAbsoluteEvent = false;
 let pos = null, posErr = '';
 let planes = new Map();
@@ -122,19 +122,62 @@ let geoId = null, pollTimer = null, drawTimer = null, ctl = null;
 const routes = new Map();
 
 /* ---------- orientation ---------- */
-// Two ways to know which way the wearer faces, both counted clockwise:
-//  1. Turn sensor: the gyroscope's turn rate about the vertical (found from
-//     gravity), added up over time. It is physics, so it does not depend on how
-//     a device lays out its angles, and looking up or tilting does not move it.
-//  2. Angle: the device's own alpha angle. On the Display glasses a test showed
-//     it rises when turning right and holds steady when looking up or tilting.
-// Auto uses the turn sensor when the device supplies one, otherwise the angle.
+// Three ways to know which way the wearer faces, all counted clockwise. A
+// recording from the Display glasses (Dec 2026) settled which to trust:
+//  O. Orientation sensor: the platform's fused rotation, read as a quaternion.
+//     Steady when still, a square right turn read 87 degrees, and looking up,
+//     down or tilting moved it only a few degrees. Used first.
+//  T. Turn sensor: the gyroscope's turn rate about the vertical (found from
+//     gravity), added up over time. The same turn read 91 degrees. Used second.
+//  A. Angle: the alpha angle from deviceorientation. On the glasses it wandered
+//     13 degrees a second while still, so it is the last resort there.
 let rawEv = null, geoDiag = '';
 let alphaHdg = null, wkSeen = false;
 let gyroHdg = 0, gyroN = 0, gyroT = 0, grav = null, lastMo = null;
+let quatHdg = null, quatN = 0, quatSens = null, quatKind = '', quatErr = '';
 const gyroOk = () => gyroN >= 5;
-const usingGyro = () => hmode < 2 && gyroOk() && !wkSeen;
-const pickHdg = () => { rawHdg = usingGyro() ? gyroHdg : alphaHdg; };
+const quatOk = () => quatN >= 3;
+function src() {
+  if (hmode === 3 || wkSeen) return 'A';
+  if (hmode < 2 && quatOk()) return 'O';
+  return gyroOk() ? 'T' : 'A';
+}
+const pickHdg = () => { const k = src(); rawHdg = k === 'O' ? quatHdg : k === 'T' ? gyroHdg : alphaHdg; };
+// Chromium hands the gyroscope's x, y, z out as alpha, beta, gamma. The standard
+// says beta, gamma, alpha. The glasses' recording confirmed the Chromium order.
+const CHROMIUM = /Chrome|Chromium|Edg\//.test(navigator.userAgent);
+function onQuat() {
+  const q = quatSens && quatSens.quaternion; if (!q) return;
+  const x = q[0], y = q[1], z = q[2], w = q[3];
+  // Worn level, the device's x points right, y up and z back at the wearer.
+  const fx = -2 * (x * z + y * w), fy = -2 * (y * z - x * w);        // forward (minus z), east and north parts
+  const rx = 1 - 2 * (y * y + z * z), ry = 2 * (x * y + z * w);      // right (x), east and north parts
+  // Forward is the honest answer and ignores head tilt, but it goes vertical when
+  // looking straight up or down. The right-hand axis, turned a quarter, points the
+  // same way and stays level then, so lean on it as forward runs out.
+  const fh = Math.hypot(fx, fy), rh = Math.hypot(rx, ry);
+  const wgt = Math.max(0, Math.min(1, (fh - 0.2) / 0.3));
+  let e = 0, n = 0;
+  if (fh > 1e-6) { e += wgt * fx / fh; n += wgt * fy / fh; }
+  if (rh > 1e-6) { e += (1 - wgt) * -ry / rh; n += (1 - wgt) * rx / rh; }
+  if (Math.hypot(e, n) < 0.05) return;
+  quatHdg = norm(Math.atan2(e, n) * R2D);
+  quatN++;
+  if (src() === 'O') hdgAbsolute = false;
+  pickHdg();
+  if (screen === 'cal' && quatN % 4 === 0) paintCal();
+}
+function startQuat(kinds) {
+  if (quatSens || !kinds.length) return;
+  const name = kinds[0], rest = kinds.slice(1);
+  try {
+    if (typeof window[name] !== 'function') throw new Error('missing');
+    const sn = new window[name]({ frequency: 30 });
+    sn.onreading = onQuat;
+    sn.onerror = e => { quatErr = name + ' ' + ((e.error && e.error.name) || 'error'); if (quatSens === sn) { quatSens = null; if (!quatOk()) startQuat(rest); } };
+    quatSens = sn; quatKind = name; sn.start();
+  } catch (e) { quatErr = name + ' ' + ((e && e.name) || 'threw'); quatSens = null; startQuat(rest); }
+}
 function onOrientation(ev) {
   rawEv = { a: ev.alpha, b: ev.beta, g: ev.gamma, abs: ev.absolute === true || ev.type === 'deviceorientationabsolute', wk: ev.webkitCompassHeading };
   if (screen === 'diag') diagSample(ev.type === 'deviceorientationabsolute' ? 1 : 0);
@@ -148,7 +191,7 @@ function onOrientation(ev) {
   if (h === null) return;
   if (abs) sawAbsoluteEvent = true;
   alphaHdg = alphaHdg === null ? h : norm(alphaHdg + diff(h, alphaHdg) * 0.3);
-  if (!usingGyro()) hdgAbsolute = abs;
+  if (src() === 'A') hdgAbsolute = abs;
   pickHdg();
   if (screen === 'cal') paintCal();
 }
@@ -162,13 +205,13 @@ function onMotion(ev) {
   const now = performance.now(), dt = (now - gyroT) / 1000;
   gyroT = now;
   if (gl < 3 || dt <= 0 || dt > 0.25) return;   // skip gaps, so a stalled page cannot invent a turn
-  // rotationRate: beta is about x, gamma about y, alpha about z, in degrees per second.
-  // Its part along "up" is the turn rate, counter-clockwise seen from above.
-  let rate = (rr.beta * grav[0] + rr.gamma * grav[1] + rr.alpha * grav[2]) / gl;
+  // The part of the turn rate along "up", counter-clockwise seen from above, in degrees per second.
+  const wx = CHROMIUM ? rr.alpha : rr.beta, wy = CHROMIUM ? rr.beta : rr.gamma, wz = CHROMIUM ? rr.gamma : rr.alpha;
+  let rate = (wx * grav[0] + wy * grav[1] + wz * grav[2]) / gl;
   if (Math.abs(rate) < 0.4) rate = 0;           // ignore sensor creep while still
   gyroHdg = norm(gyroHdg - rate * dt);
   gyroN++;
-  if (usingGyro()) hdgAbsolute = false;
+  if (src() === 'T') hdgAbsolute = false;
   pickHdg();
   if (screen === 'diag') diagSample(2);
   if (screen === 'cal' && gyroN % 6 === 0) paintCal();
@@ -181,6 +224,7 @@ async function startOrientation(askPermission) {
     }
   }
   if (!moOn) { window.addEventListener('devicemotion', onMotion); moOn = true; }   // stays on so turns are never missed
+  startQuat(['AbsoluteOrientationSensor', 'RelativeOrientationSensor']);
   if (oriOn) return;
   window.addEventListener('deviceorientationabsolute', onOrientation);
   window.addEventListener('deviceorientation', onOrientation);
@@ -192,12 +236,12 @@ function stopOrientation() {
   window.removeEventListener('deviceorientation', onOrientation);
   oriOn = false;
 }
-const reversed = () => hmode === 1 || hmode === 3;
+const reversed = () => hmode === 1;
 const sensed = () => reversed() ? norm(-rawHdg) : rawHdg;
-const offGet = () => usingGyro() ? gOff : offset;
-const offSet = v => { if (usingGyro()) gOff = v; else { offset = v; store.set('offset', v); } };
+const offGet = () => { const k = src(); return k === 'A' ? offset : sOff[k]; };
+const offSet = v => { const k = src(); if (k === 'A') { offset = v; store.set('offset', v); } else sOff[k] = v; };
 const heading = () => FIXED_HDG !== null ? FIXED_HDG : rawHdg === null ? null : norm(sensed() + offGet());
-const srcLabel = () => (usingGyro() ? 'TURN SENSOR' : 'ANGLE') + (reversed() ? ' REVERSED' : '');
+const srcLabel = () => ({ O: 'ORIENTATION SENSOR', T: 'TURN SENSOR', A: 'ANGLE' })[src()] + (reversed() ? ' REVERSED' : '');
 window.__overhead = { heading: () => heading(), source: () => srcLabel(), steps: () => DIAG_STEPS.length };   // read-only hooks for testing
 
 /* ---------- compass test: records raw sensor readings through a few poses ---------- */
@@ -238,7 +282,7 @@ function diagSample(isAbsEvent) {
     d.last = t;
     d.samples.push([t, r1(e.a), r1(e.b), r1(e.g), e.abs ? 1 : 0, isAbsEvent, gyroOk() ? r1(gyroHdg) : null, ...m.map(r1)]);
   }
-  $('diagRaw').textContent = `a ${r1(e.a)}  b ${r1(e.b)}  g ${r1(e.g)}  turn ${gyroOk() ? r1(gyroHdg) : 'none'}`;
+  $('diagRaw').textContent = `a ${r1(e.a)}  turn ${gyroOk() ? r1(gyroHdg) : 'none'}  ori ${quatOk() ? r1(quatHdg) : 'none'}`;
 }
 function paintDiag() {
   const d = diagRec; if (!d) return;
@@ -254,7 +298,7 @@ function paintDiag() {
 }
 async function diagNext() {
   const d = diagRec; if (!d || d.state !== 'run') return;
-  d.marks.push({ step: d.step + 1, t: Date.now() - d.t0, a: rawEv ? r1(rawEv.a) : null, b: rawEv ? r1(rawEv.b) : null, g: rawEv ? r1(rawEv.g) : null, turn: gyroOk() ? r1(gyroHdg) : null });
+  d.marks.push({ step: d.step + 1, t: Date.now() - d.t0, a: rawEv ? r1(rawEv.a) : null, b: rawEv ? r1(rawEv.b) : null, g: rawEv ? r1(rawEv.g) : null, turn: gyroOk() ? r1(gyroHdg) : null, qh: quatOk() ? r1(quatHdg) : null });
   if (++d.step < DIAG_STEPS.length) { paintDiag(); return; }
   d.state = 'sending'; diagStopSensors(); paintDiag();
   const payload = {
@@ -262,7 +306,7 @@ async function diagNext() {
     view: [window.innerWidth, window.innerHeight, window.devicePixelRatio, (window.screen && window.screen.orientation && window.screen.orientation.angle)],
     absEventSupported: 'ondeviceorientationabsolute' in window, sawAbsolute: sawAbsoluteEvent,
     sensorApis: { AbsoluteOrientationSensor: typeof window.AbsoluteOrientationSensor, RelativeOrientationSensor: typeof window.RelativeOrientationSensor, Magnetometer: typeof window.Magnetometer },
-    motionEvents: gyroN, source: srcLabel(), hmode, sensorErr: d.sensorErr,
+    motionEvents: gyroN, quatEvents: quatN, quatKind, quatErr, source: srcLabel(), hmode, sensorErr: d.sensorErr,
     cols: 't,alpha,beta,gamma,abs,evt(0 rel 1 abs 2 motion),turnSum,rrAlpha,rrBeta,rrGamma,ax,ay,az',
     steps: DIAG_STEPS, marks: d.marks, samples: d.samples, quats: d.quats,
   };
@@ -605,7 +649,7 @@ function draw() {
     text(lastOk ? 'UP / DOWN CHANGES RANGE' : feedErr ? 'RETRYING, SLOWING DOWN BETWEEN TRIES' : '', 22, 548, C.dim, 15, 500);
     if (!lastOk && feedErr) { const r = srcErrs.filter(x => x.startsWith('relay')).concat(srcErrs.filter(x => x.includes('/'))); text(fit(r.slice(0, 3).join(', '), 76), 22, 568, C.dim, 12, 500); text(fit(r.slice(3, 6).join(', '), 76), 22, 584, C.dim, 12, 500); }
   }
-  text(VERSION + (FIXED_HDG === null && rawHdg !== null ? (usingGyro() ? ' T' : ' A') : '') + (srcName && !demo ? '  VIA ' + srcName.toUpperCase() : ''), 578, 598, C.dim, 11, 500, 'right');
+  text(VERSION + (FIXED_HDG === null && rawHdg !== null ? ' ' + src() : '') + (srcName && !demo ? '  VIA ' + srcName.toUpperCase() : ''), 578, 598, C.dim, 11, 500, 'right');
 }
 
 function drawDetail(target, haveHdg, stale) {
@@ -707,7 +751,7 @@ window.addEventListener('popstate', e => {
 function paintNote(msg, err) {
   const n = $('note');
   n.className = err ? 'err' : '';
-  n.textContent = msg || 'Up / down sets range. Left / right steps through planes. Pinch opens photo and details. (v11)';
+  n.textContent = msg || 'Up / down sets range. Left / right steps through planes. Pinch opens photo and details. (v12)';
 }
 function paintCal() {
   const h = heading();
@@ -715,7 +759,7 @@ function paintCal() {
   const f = v => typeof v === 'number' ? Math.round(v) : '-';
   $('calRaw').textContent = (rawEv ? `RAW a${f(rawEv.a)} b${f(rawEv.b)} g${f(rawEv.g)} ${rawEv.abs ? 'ABS' : 'REL'}${typeof rawEv.wk === 'number' ? ' wk' + f(rawEv.wk) : ''}` : 'RAW no sensor events') + '  |  ' + (geoDiag || 'GPS not checked');
   const o = offGet();
-  $('calState').textContent = rawHdg === null ? 'Waiting for compass' : srcLabel() + (hmode < 2 && !gyroOk() ? ' (no turn sensor)' : '') + (usingGyro() ? ': set north each session' : '') + (o ? `  (trim ${o > 0 ? '+' : ''}${Math.round(o)}\u00b0)` : '');
+  $('calState').textContent = rawHdg === null ? 'Waiting for compass' : srcLabel() + (src() === 'A' && hmode < 3 && !wkSeen ? ' (no motion sensors)' : '') + (src() !== 'A' ? ': set north each session' : '') + (o ? `  (trim ${o > 0 ? '+' : ''}${Math.round(o)}\u00b0)` : '');
 }
 
 $('bStart').addEventListener('click', () => { lastHomeBtn = 'bStart'; open('radar'); startRadar(false, true); });
@@ -750,8 +794,8 @@ window.addEventListener('keydown', e => {
     if (k === 'Enter' || k === ' ') { e.preventDefault(); if (rawHdg !== null) offSet(diff(0, sensed())); }
     else if (k === 'ArrowLeft') { e.preventDefault(); offSet(diff(offGet() - 5, 0)); }
     else if (k === 'ArrowRight') { e.preventDefault(); offSet(diff(offGet() + 5, 0)); }
-    else if (k === 'ArrowUp') { e.preventDefault(); offSet(0); hmode = 0; store.set('hmode', 0); pickHdg(); }
-    else if (k === 'ArrowDown') { e.preventDefault(); hmode = (hmode + 1) % 4; store.set('hmode', hmode); pickHdg(); }
+    else if (k === 'ArrowUp') { e.preventDefault(); offSet(0); hmode = 0; store.set('hmode2', 0); pickHdg(); }
+    else if (k === 'ArrowDown') { e.preventDefault(); hmode = (hmode + 1) % 4; store.set('hmode2', hmode); pickHdg(); }
     else return;
     paintCal(); return;
   }
