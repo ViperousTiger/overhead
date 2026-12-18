@@ -57,6 +57,7 @@
   <p id="calState" role="status">Waiting for compass</p>
   <p>Turn left: the number should go <b>down</b>. If it goes up, press down to swap direction.</p>
   <p>Left / right trims 5&deg;. Up resets.</p>
+  <p id="calRaw" style="font-size:clamp(12px,2.9vmin,17px)"></p>
 </main>
 
 <main id="radar" class="screen">
@@ -118,7 +119,9 @@ function facing(a, b, g) {
   const n = useBack ? -(sA * sG - cA * cG * sB) : cA * cB;
   return norm(Math.atan2(e, n) * R2D);
 }
+let rawEv = null, geoDiag = '';
 function onOrientation(ev) {
+  rawEv = { a: ev.alpha, b: ev.beta, g: ev.gamma, abs: ev.absolute === true || ev.type === 'deviceorientationabsolute', wk: ev.webkitCompassHeading };
   let h = null, abs = false;
   if (typeof ev.webkitCompassHeading === 'number' && !isNaN(ev.webkitCompassHeading)) { h = ev.webkitCompassHeading; abs = true; }
   else if (typeof ev.alpha === 'number' && ev.alpha !== null) {
@@ -463,17 +466,27 @@ window.addEventListener('popstate', e => show((e.state && e.state.s) || 'home'))
 function paintNote(msg, err) {
   const n = $('note');
   n.className = err ? 'err' : '';
-  n.textContent = msg || (offset ? `North trim ${offset > 0 ? '+' : ''}${Math.round(offset)}\u00b0 saved.` : 'Up / down sets range. Left / right steps through planes. Pinch locks one. (v3)');
+  n.textContent = msg || (offset ? `North trim ${offset > 0 ? '+' : ''}${Math.round(offset)}\u00b0 saved.` : 'Up / down sets range. Left / right steps through planes. Pinch locks one. (v4)');
 }
 function paintCal() {
   const h = heading();
   $('calHdg').textContent = h === null ? '---' : String(Math.round(h) % 360).padStart(3, '0') + '\u00b0';
+  const f = v => typeof v === 'number' ? Math.round(v) : '-';
+  $('calRaw').textContent = (rawEv ? `RAW a${f(rawEv.a)} b${f(rawEv.b)} g${f(rawEv.g)} ${rawEv.abs ? 'ABS' : 'REL'}${typeof rawEv.wk === 'number' ? ' wk' + f(rawEv.wk) : ''}` : 'RAW no sensor events') + '  |  ' + (geoDiag || 'GPS not checked');
   $('calState').textContent = rawHdg === null ? 'Waiting for compass' : (hdgAbsolute ? 'Compass live' : 'Relative compass: set north each session') + (flip ? '' : '  (direction swapped)') + (offset ? `  (trim ${offset > 0 ? '+' : ''}${Math.round(offset)}\u00b0)` : '');
 }
 
 $('bStart').addEventListener('click', () => { lastHomeBtn = 'bStart'; open('radar'); startRadar(false, true); });
 $('bDemo').addEventListener('click', () => { lastHomeBtn = 'bDemo'; open('radar'); startRadar(true, false); });
-$('bCal').addEventListener('click', () => { lastHomeBtn = 'bCal'; open('cal'); startOrientation(true); });
+$('bCal').addEventListener('click', () => {
+  lastHomeBtn = 'bCal'; open('cal'); startOrientation(true);
+  if (!navigator.geolocation) { geoDiag = 'GPS unsupported'; return; }
+  geoDiag = 'GPS asking';
+  navigator.geolocation.getCurrentPosition(
+    p => { geoDiag = `GPS ${p.coords.latitude.toFixed(2)},${p.coords.longitude.toFixed(2)} +/-${Math.round(p.coords.accuracy)}m`; if (screen === 'cal') paintCal(); },
+    e => { geoDiag = 'GPS ' + (e.code === 1 ? 'denied' : e.code === 2 ? 'unavailable' : 'timeout'); if (screen === 'cal') paintCal(); },
+    { enableHighAccuracy: true, maximumAge: 15000, timeout: 20000 });
+});
 
 const homeBtns = ['bStart', 'bCal', 'bDemo'];
 window.addEventListener('keydown', e => {
