@@ -55,7 +55,8 @@
   <p>Face <b>true north</b>, then pinch.</p>
   <div id="calHdg">---</div>
   <p id="calState" role="status">Waiting for compass</p>
-  <p>Left / right trims 5&deg;. Up resets. Back when done.</p>
+  <p>Turn left: the number should go <b>down</b>. If it goes up, press down to reverse it.</p>
+  <p>Left / right trims 5&deg;. Up resets.</p>
 </main>
 
 <main id="radar" class="screen">
@@ -95,6 +96,7 @@ let screen = 'home';
 let demo = false, running = false;
 let range = store.get('range', 20);
 let offset = store.get('offset', 0);
+let flip = store.get('flip', false);   // reverses turn direction if the sensor is mounted mirrored
 let rawHdg = null, hdgAbsolute = false, sawAbsoluteEvent = false, useBack = false;
 let pos = null, posErr = '';
 let planes = new Map();
@@ -148,7 +150,8 @@ function stopOrientation() {
   window.removeEventListener('deviceorientation', onOrientation);
   oriOn = false;
 }
-const heading = () => FIXED_HDG !== null ? FIXED_HDG : rawHdg === null ? null : norm(rawHdg + offset);
+const sensed = () => flip ? norm(-rawHdg) : rawHdg;
+const heading = () => FIXED_HDG !== null ? FIXED_HDG : rawHdg === null ? null : norm(sensed() + offset);
 
 /* ---------- position ---------- */
 function startGeo() {
@@ -465,7 +468,7 @@ function paintNote(msg, err) {
 function paintCal() {
   const h = heading();
   $('calHdg').textContent = h === null ? '---' : String(Math.round(h) % 360).padStart(3, '0') + '\u00b0';
-  $('calState').textContent = rawHdg === null ? 'Waiting for compass' : (hdgAbsolute ? 'Compass live' : 'Relative compass: set north each session') + (offset ? `  (trim ${offset > 0 ? '+' : ''}${Math.round(offset)}\u00b0)` : '');
+  $('calState').textContent = rawHdg === null ? 'Waiting for compass' : (hdgAbsolute ? 'Compass live' : 'Relative compass: set north each session') + (flip ? '  (reversed)' : '') + (offset ? `  (trim ${offset > 0 ? '+' : ''}${Math.round(offset)}\u00b0)` : '');
 }
 
 $('bStart').addEventListener('click', () => { lastHomeBtn = 'bStart'; open('radar'); startRadar(false, true); });
@@ -486,10 +489,11 @@ window.addEventListener('keydown', e => {
     return;                                                     // Enter / pinch clicks the focused button natively
   }
   if (screen === 'cal') {
-    if (k === 'Enter' || k === ' ') { e.preventDefault(); if (rawHdg !== null) { offset = diff(0, rawHdg); store.set('offset', offset); } }
+    if (k === 'Enter' || k === ' ') { e.preventDefault(); if (rawHdg !== null) { offset = diff(0, sensed()); store.set('offset', offset); } }
     else if (k === 'ArrowLeft') { e.preventDefault(); offset = diff(offset - 5, 0); store.set('offset', offset); }
     else if (k === 'ArrowRight') { e.preventDefault(); offset = diff(offset + 5, 0); store.set('offset', offset); }
-    else if (k === 'ArrowUp') { e.preventDefault(); offset = 0; store.set('offset', 0); }
+    else if (k === 'ArrowUp') { e.preventDefault(); offset = 0; flip = false; store.set('offset', 0); store.set('flip', false); }
+    else if (k === 'ArrowDown') { e.preventDefault(); flip = !flip; store.set('flip', flip); }
     else return;
     paintCal(); return;
   }
