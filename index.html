@@ -87,6 +87,7 @@ if (Q.get('api')) store.set('api', Q.get('api').replace(/\/+$/, ''));
 const API = store.get('api', 'https://overhead-relay.bowleybox1999.workers.dev');   // Jonathan's own relay, tried first
 const FIXED_HDG = Q.get('hdg') !== null && Q.get('hdg') !== '' ? norm(+Q.get('hdg')) : null;
 
+const VERSION = 'V7';
 const RANGES = [5, 10, 20, 40, 80];
 const CONE = 18;            // half-angle of the "looking at" cone, degrees
 const POLL_MS = 12000;
@@ -441,9 +442,9 @@ function draw() {
     const msg = posErr ? 'TURN ON LOCATION FOR THIS APP' : !pos ? 'WAITING FOR LOCATION' : feedErr && !lastOk ? 'COULD NOT REACH A FLIGHT FEED' : !lastOk ? 'LOADING TRAFFIC' : `NOTHING WITHIN ${range} NM`;
     text(msg, 22, 520, C.dim, 20, 600);
     text(lastOk ? 'UP / DOWN CHANGES RANGE' : feedErr ? 'RETRYING, SLOWING DOWN BETWEEN TRIES' : '', 22, 548, C.dim, 15, 500);
-    if (!lastOk && feedErr) { const r = srcErrs.filter(x => x.includes('/')); text(fit(r.slice(0, 3).join(', '), 76), 22, 568, C.dim, 12, 500); text(fit(r.slice(3, 6).join(', '), 76), 22, 584, C.dim, 12, 500); }
+    if (!lastOk && feedErr) { const r = srcErrs.filter(x => x.startsWith('relay')).concat(srcErrs.filter(x => x.includes('/'))); text(fit(r.slice(0, 3).join(', '), 76), 22, 568, C.dim, 12, 500); text(fit(r.slice(3, 6).join(', '), 76), 22, 584, C.dim, 12, 500); }
   }
-  if (srcName && !demo) text('VIA ' + srcName.toUpperCase(), 578, 586, C.dim, 12, 500, 'right');
+  text(VERSION + (srcName && !demo ? '  VIA ' + srcName.toUpperCase() : ''), 578, 598, C.dim, 11, 500, 'right');
 }
 
 /* ---------- run control ---------- */
@@ -484,7 +485,7 @@ window.addEventListener('popstate', e => show((e.state && e.state.s) || 'home'))
 function paintNote(msg, err) {
   const n = $('note');
   n.className = err ? 'err' : '';
-  n.textContent = msg || (offset ? `North trim ${offset > 0 ? '+' : ''}${Math.round(offset)}\u00b0 saved.` : 'Up / down sets range. Left / right steps through planes. Pinch locks one. (v6)');
+  n.textContent = msg || (offset ? `North trim ${offset > 0 ? '+' : ''}${Math.round(offset)}\u00b0 saved.` : 'Up / down sets range. Left / right steps through planes. Pinch locks one. (v7)');
 }
 function paintCal() {
   const h = heading();
